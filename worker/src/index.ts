@@ -29,6 +29,7 @@ import { getPortfolio, alchemySolanaUrl, RpcError } from "./portfolio";
 import { isRailwayPath, proxyToRailway } from "./railway";
 import { fetchSignals, parseSignalsRequest } from "./jev";
 import { buildNarrationBody, parseNarrationRequest } from "./narration";
+import { buildDeepBody, parseDeepRequest } from "./deep";
 
 export interface Env {
   ANTHROPIC_API_KEY: string;
@@ -402,28 +403,10 @@ async function handleAiSignals(req: Request, env: Env): Promise<Response> {
 }
 
 async function handleAiDeepExtension(req: Request, env: Env): Promise<Response> {
-  const body = await req.json<Record<string, unknown>>();
-
-  const mint = typeof body.mint === "string" ? body.mint.trim() : "";
-  const ticker = typeof body.ticker === "string" ? body.ticker.trim() : "";
-  if (!mint || !ticker) {
-    return err("Missing required fields: mint, ticker", 400);
-  }
-
-  const price = typeof body.price === "number" && isFinite(body.price) ? body.price : 0;
-  const safetyScore = typeof body.safetyScore === "number" && isFinite(body.safetyScore)
-    ? Math.max(0, Math.min(100, body.safetyScore)) : 0;
-  const volume24h = typeof body.volume24h === "number" && isFinite(body.volume24h) ? body.volume24h : 0;
-
-  const systemPrompt =
-    "You are a DeFi analyst for Solana traders. Write 3-4 sentences analyzing the token's risk, momentum, and key on-chain signals. Be direct and data-driven. No disclaimers.";
-
-  const userContent = [
-    `Token: ${ticker} (${mint})`,
-    `Safety score: ${safetyScore}/100`,
-    `Price: $${price}`,
-    `24h volume: $${volume24h.toLocaleString()}`,
-  ].join("\n");
+  const body = await req.json<Record<string, unknown>>().catch(() => null);
+  if (!body) return err("Invalid JSON body");
+  const parsed = parseDeepRequest(body);
+  if (typeof parsed === "string") return err(parsed);
 
   const upstream = await fetch(`${ANTHROPIC_BASE}/messages`, {
     method: "POST",
@@ -432,19 +415,9 @@ async function handleAiDeepExtension(req: Request, env: Env): Promise<Response> 
       "x-api-key": env.ANTHROPIC_API_KEY,
       "anthropic-version": "2023-06-01",
     },
-    body: JSON.stringify({
-      model: "claude-sonnet-4-6",
-      max_tokens: 300,
-      system: systemPrompt,
-      messages: [{ role: "user", content: userContent }],
-      stream: true,
-    }),
+    body: JSON.stringify(buildDeepBody(parsed)),
   });
-
-  if (!upstream.ok) {
-    const errorText = await upstream.text();
-    return err(`Anthropic error ${upstream.status}: ${errorText}`, upstream.status);
-  }
+  if (!upstream.ok) return err(`Anthropic error ${upstream.status}`, 502);
 
   return new Response(upstream.body, {
     status: upstream.status,

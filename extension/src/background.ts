@@ -5,7 +5,7 @@ import {
 } from "./alerts-api";
 import { rankQuotes } from "./multi-quote-utils";
 import type {
-  BgRequest, BgResponse, SafetyScore, TokenData, TokenPrice,
+  BgRequest, BgResponse, SafetyScore, TokenData, TokenMarket, TokenPrice,
   WalletState, PriceAlert, WatchItem, WatchItemWithPrice, SkillSettings,
   DeepPortRequest, DeepPortMessage, AdapterQuote, MultiAdapterQuote,
   PortfolioItem, SwapResult, PendingSwap,
@@ -30,6 +30,7 @@ interface CacheEntry<T> { data: T; expiresAt: number; }
 
 const safetyCache = new Map<string, CacheEntry<SafetyScore>>();
 const priceCache  = new Map<string, CacheEntry<TokenPrice | null>>();
+const marketCache = new Map<string, TokenMarket>(); // refreshed with safety/price
 const dedupMap    = new Map<string, number>();
 
 const signalsCache = new Map<string, CacheEntry<JevSignals>>();
@@ -62,7 +63,12 @@ async function getTokenData(address: string): Promise<TokenData> {
   if (!safetyFresh || !priceFresh) {
     const token = await fetchToken(address);
     if (!token) throw new Error("Token not found on Jupiter");
-    if (!safetyFresh) safetyCache.set(address, { data: token.safety, expiresAt: Date.now() + SAFETY_TTL_MS });
+    // Without RugCheck the score is incomplete: keep it only briefly.
+    if (!safetyFresh) safetyCache.set(address, {
+      data: token.safety,
+      expiresAt: Date.now() + (token.rugcheckOk ? SAFETY_TTL_MS : PRICE_TTL_MS),
+    });
+    marketCache.set(address, token.market);
     if (!priceFresh)  priceCache.set(address,  { data: token.price,  expiresAt: Date.now() + PRICE_TTL_MS  });
   }
 
@@ -70,6 +76,7 @@ async function getTokenData(address: string): Promise<TokenData> {
     address,
     safety: safetyCache.get(address)!.data,
     price:  priceCache.get(address)!.data ?? null,
+    market: marketCache.get(address)!,
   };
 }
 
@@ -652,12 +659,11 @@ async function handleMessage(
         quotes.push(raydiumResult.value);
       }
 
-      if (!quotes.length) {
+      const ranked = rankQuotes(quotes);
+      if (!ranked.length) {
         respond({ ok: false, error: "No quotes available" });
         return;
       }
-
-      const ranked = rankQuotes(quotes);
       const result: MultiAdapterQuote = { best: ranked[0], all: ranked };
       respond({ ok: true, data: result });
       return;

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { describe, it, expect } from "vitest";
-import { formatSolAmount, parseOutputAmount, buildTradeHTML, buildTradePanel, maxSpendableSol } from "../../skills/trade";
+import { describe, it, expect, vi } from "vitest";
+import { formatSolAmount, parseOutputAmount, buildTradeHTML, buildTradePanel, maxSpendableSol, toRawAmount } from "../../skills/trade";
 import type { WalletState } from "../../types";
 
 describe("formatSolAmount()", () => {
@@ -142,5 +142,38 @@ describe("buy Max", () => {
     panel.querySelector<HTMLButtonElement>("#qd-trade-max")?.click();
     expect(panel.innerHTML).toContain("Not enough SOL");
     document.body.removeChild(panel);
+  });
+});
+
+describe("toRawAmount()", () => {
+  it("uses the token's own decimals", () => {
+    expect(toRawAmount("100", 5)).toBe(10_000_000);
+    expect(toRawAmount("1.5", 9)).toBe(1_500_000_000);
+    expect(toRawAmount("7", 0)).toBe(7);
+  });
+  it("never rounds up past what was typed", () => {
+    expect(toRawAmount("0.123456789", 6)).toBe(123_456);
+  });
+  it("rejects invalid, zero and unsafe amounts", () => {
+    for (const v of ["", "abc", "-1", "0", "0.0000001", "1e3", "99999999999999"]) expect(toRawAmount(v, 6)).toBeNull();
+  });
+});
+
+describe("sell flow", () => {
+  it("quotes and sells a 5-decimal token in its real base units", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    vi.stubGlobal("chrome", { runtime: { sendMessage: (m: Record<string, unknown>, cb: (r: unknown) => void) => {
+      sent.push(m);
+      const q = { adapter: "jupiter", outAmount: "1", priceImpactPct: 0, routeLabel: "J" };
+      cb(m.type === "quote_multi" ? { ok: true, data: { best: q, all: [q] } } : { ok: true, data: { signature: "s", explorer: "https://x" } });
+    } } });
+    const w: WalletState = { address: "W", adapter: "injected", connected: true };
+    const el = buildTradePanel("MINT", "BONK", w, 100.12345, 1, 5);
+    el.querySelector<HTMLButtonElement>("#qd-tab-sell")!.click();
+    await new Promise(r => setTimeout(r));
+    el.querySelector<HTMLButtonElement>("#qd-sell-btn")!.click();
+    await new Promise(r => setTimeout(r));
+    expect(sent.map(m => [m.type, m.amountLamports])).toEqual([["quote_multi", 10_012_345], ["execute_swap", 10_012_345]]);
+    vi.unstubAllGlobals();
   });
 });

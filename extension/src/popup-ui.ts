@@ -1,8 +1,9 @@
-import type { SafetyScore, TokenPrice, WalletState, PortfolioItem } from "./types";
+import type { TokenData, WalletState, PortfolioItem } from "./types";
 import { DS, ICON, safetyColor, sentenceCase, fmtUsd, ensureFonts } from "./styles";
 import { sendBg } from "./shared";
 import { buildTradePanel, SOL_MINT } from "./skills/trade";
 import { buildAlertPanel } from "./skills/alert";
+import { buildDeepPanel } from "./skills/deep";
 import type { SignalFlag } from "./jev-signals";
 
 const HOST_ID = "quickdraw-host";
@@ -80,6 +81,7 @@ export function createPopup(opts: PopupOptions): PopupController {
   const controller = new PopupController(shadow, host, opts);
   controller.attachPlacement();
   shadow.getElementById("qd-alert")?.addEventListener("click", () => controller.showAlertPanel());
+  shadow.getElementById("qd-deep")?.addEventListener("click", () => controller.showDeepPanel());
   shadow.getElementById("qd-watch")?.addEventListener("click", () => void controller.toggleWatch());
   void controller.loadWatchState();
   return controller;
@@ -94,6 +96,7 @@ export class PopupController {
   isTrading = false;
   private price: number | null = null;
   private ticker: string | null = null;
+  private token: TokenData | null = null;
   private watching = false;
 
   constructor(
@@ -177,7 +180,9 @@ export class PopupController {
     this.host.style.top = `${cy}px`;
   }
 
-  showToken(safety: SafetyScore, price: TokenPrice | null): void {
+  showToken(token: TokenData): void {
+    const { safety, price } = token;
+    this.token = token;
     const bg = safetyColor(safety.score);
     const fg = safety.textColor;
 
@@ -196,6 +201,9 @@ export class PopupController {
     if (tickerEl) tickerEl.textContent = price?.symbol ?? this.opts.address.slice(0, 6) + "…";
     const alertBtn = this.shadow.getElementById("qd-alert") as HTMLButtonElement | null;
     if (alertBtn) alertBtn.disabled = false;
+    const deepBtn = this.shadow.getElementById("qd-deep") as HTMLButtonElement | null;
+    if (deepBtn) deepBtn.disabled = false;
+    this.renderChips("qd-risks", safety.risks.map(label => ({ label, severity: safety.score < 50 ? "risk" : "caution" })));
 
     // Buy is the brand action; it no longer borrows the safety color.
     const buyBtn = this.shadow.getElementById("qd-buy") as HTMLButtonElement | null;
@@ -217,13 +225,17 @@ export class PopupController {
   }
 
   showSignals(flags: SignalFlag[]): void {
-    const el = this.shadow.getElementById("qd-signals");
+    this.renderChips("qd-signals", flags.map(f => ({ label: sentenceCase(f.label), severity: f.severity })));
+  }
+
+  private renderChips(id: string, flags: Array<{ label: string; severity: SignalFlag["severity"] }>): void {
+    const el = this.shadow.getElementById(id);
     if (!el || !flags.length) return;
     el.textContent = "";
     for (const f of flags) {
       const chip = document.createElement("span");
       chip.className = `qd-chip qd-chip-${f.severity}`;
-      chip.textContent = sentenceCase(f.label);
+      chip.textContent = f.label;
       el.appendChild(chip);
     }
     el.style.display = "flex";
@@ -277,6 +289,14 @@ export class PopupController {
     }
   }
 
+  /** Opens above the action bar, so Buy and Alert stay available. */
+  showDeepPanel(): void {
+    const slot = this.shadow.getElementById("qd-deep-slot");
+    if (!this.token || !slot || slot.childElementCount) return;
+    slot.appendChild(buildDeepPanel(this.token));
+    (this.shadow.getElementById("qd-deep") as HTMLButtonElement).disabled = true;
+  }
+
   showAlertPanel(): void {
     this.isTrading = true;
     const panel = buildAlertPanel(this.opts.address, this.tickerOrShort(), this.price);
@@ -288,18 +308,19 @@ export class PopupController {
     this.isTrading = true;
     // Look up held balance for this token
     let heldBalance = 0;
+    let decimals = this.token?.market.decimals ?? null;
     let solBalance: number | null = null;
     if (wallet.connected) {
       try {
         const portfolio = await sendBg<PortfolioItem[]>({ type: "get_portfolio" });
         const item = portfolio.find(p => p.mint === outputMint);
-        if (item) heldBalance = item.balance;
+        if (item) { heldBalance = item.balance; decimals = item.decimals; }
         const sol = portfolio.find(p => p.mint === SOL_MINT);
         solBalance = sol ? sol.balance : 0;
       } catch { /* portfolio unavailable — sell tab and Max hidden */ }
     }
 
-    const tradeEl = buildTradePanel(outputMint, ticker, wallet, heldBalance, solBalance);
+    const tradeEl = buildTradePanel(outputMint, ticker, wallet, heldBalance, solBalance, decimals);
 
     // Replace the actions bar with the trade panel inside the shadow root
     const actionsEl = this.shadow.getElementById("qd-actions-wrap");
@@ -355,7 +376,7 @@ function buildShell(address: string): string {
   #qd-price { font-size: 14px; line-height: 20px; font-weight: 700; }
   #qd-change-period { color: ${DS.textMut}; }
 
-  #qd-signals { display: none; flex-wrap: wrap; gap: 4px; }
+  #qd-signals, #qd-risks { display: none; flex-wrap: wrap; gap: 4px; }
   .qd-chip { font-size: 11px; line-height: 14px; padding: 2px 6px; border: 1px solid; }
   .qd-chip-risk { color: ${DS.danger}; border-color: ${DS.danger}; }
   .qd-chip-caution { color: ${DS.caution}; border-color: ${DS.caution}; }
@@ -370,9 +391,9 @@ function buildShell(address: string): string {
   #qd-buy { background: ${DS.raised}; color: ${DS.textMut}; font-weight: 700; }
   #qd-buy.ready { background: ${DS.yellow}; color: #111; }
   #qd-buy.ready:hover { background: #fff04f; }
-  #qd-alert, #qd-cancel { background: ${DS.bg}; color: ${DS.textSec}; border-left: 1px solid ${DS.hairline}; }
-  #qd-alert:hover:not(:disabled), #qd-cancel:hover { background: ${DS.raised}; color: ${DS.text}; }
-  #qd-alert:disabled { color: ${DS.textMut}; cursor: default; }
+  #qd-deep, #qd-alert, #qd-cancel { background: ${DS.bg}; color: ${DS.textSec}; border-left: 1px solid ${DS.hairline}; }
+  #qd-deep:hover:not(:disabled), #qd-alert:hover:not(:disabled), #qd-cancel:hover { background: ${DS.raised}; color: ${DS.text}; }
+  #qd-deep:disabled, #qd-alert:disabled { color: ${DS.textMut}; cursor: default; }
 </style>
 <div class="popup">
   <div id="qd-header">
@@ -394,12 +415,15 @@ function buildShell(address: string): string {
       <span id="qd-change"></span>
       <span id="qd-change-period"></span>
     </div>
+    <div id="qd-risks"></div>
     <div id="qd-signals"></div>
   </div>
   <div id="qd-narration"></div>
+  <div id="qd-deep-slot"></div>
   <div id="qd-actions-wrap">
     <div class="qd-actions">
       <button id="qd-buy">Buy</button>
+      <button id="qd-deep" disabled title="Deep analysis">Deep</button>
       <button id="qd-alert" disabled>Alert</button>
       <button id="qd-cancel">Cancel</button>
     </div>

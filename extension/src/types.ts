@@ -7,6 +7,8 @@ export interface SafetyScore {
   mintAuthDisabled: boolean;
   freezeAuthDisabled: boolean;
   isSuspicious: boolean;
+  /** Reasons the score was lowered, most serious first; shown in the popup. */
+  risks: string[];
   summary: string;
 }
 
@@ -18,10 +20,21 @@ export interface TokenPrice {
   name: string;
 }
 
+/** Token facts from Jupiter; null means unknown, never zero. */
+export interface TokenMarket {
+  decimals: number | null;
+  volume24h: number | null;
+  liquidity: number | null;
+  marketCap: number | null;
+  holderCount: number | null;
+  topHoldersPct: number | null;
+}
+
 export interface TokenData {
   address: string;
   safety: SafetyScore;
   price: TokenPrice | null;
+  market: TokenMarket;
 }
 
 export interface SwapQuote {
@@ -110,9 +123,16 @@ export const DEFAULT_SKILL_SETTINGS: SkillSettings = {
 export interface DeepPortRequest {
   mint: string;
   ticker: string;
-  price: number;
+  price: number | null;
+  change24h: number | null;
   safetyScore: number;
-  volume24h: number;
+  safetyLabel: string;
+  safetySummary: string;
+  volume24h: number | null;
+  liquidity: number | null;
+  marketCap: number | null;
+  holderCount: number | null;
+  topHoldersPct: number | null;
 }
 
 export interface DeepPortChunk {

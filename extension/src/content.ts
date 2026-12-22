@@ -158,7 +158,7 @@ async function triggerAddress(address: string, rawX: number, rawY: number, sourc
   }
   if (!controller) return;
 
-  controller.showToken(tokenData.safety, tokenData.price);
+  controller.showToken(tokenData);
   if (verdict) {
     controller.showSignals(verdict.flags);
   } else if (signals) {

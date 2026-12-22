@@ -52,13 +52,13 @@ export interface NarrationRequest {
   flags: string[];
 }
 
-function str(v: unknown, max: number): string | null {
+export function str(v: unknown, max: number): string | null {
   if (typeof v !== "string") return null;
   const t = v.replace(/\s+/g, " ").trim();
   return t ? t.slice(0, max) : null;
 }
 
-function finite(v: unknown): number | null {
+export function finite(v: unknown): number | null {
   return typeof v === "number" && isFinite(v) ? v : null;
 }
 
@@ -86,7 +86,7 @@ export function parseNarrationRequest(body: Record<string, unknown>): NarrationR
     address,
     score: Math.max(0, Math.min(100, Math.round(score))),
     label,
-    summary: str(safety?.summary, 200) ?? "",
+    summary: str(safety?.summary, 400) ?? "",
     priceUsd: finite(price?.usd),
     symbol: str(price?.symbol, 24),
     social: tweet ? {

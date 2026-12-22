@@ -31,6 +31,24 @@ export function parseOutputAmount(rawAmount: string, decimals: number): string {
   return `${whole}.${frac}`;
 }
 
+/**
+ * What the user typed, in base units. String math, so floats can't round it up.
+ * Null when invalid, zero, or too large for the swap API.
+ */
+export function toRawAmount(input: string, decimals: number): number | null {
+  const m = /^(\d*)(?:\.(\d*))?$/.exec(input.trim());
+  if (!m) return null;
+  const raw = Number((m[1] || "0") + (m[2] ?? "").slice(0, decimals).padEnd(decimals, "0"));
+  return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+}
+
+/** A balance as an exact input value: "100.12345", never rounded up. */
+function balanceInput(balance: number, decimals: number | null): string {
+  if (!(balance > 0)) return "0";
+  const s = balance.toFixed(decimals ?? 4);
+  return s.includes(".") ? s.replace(/\.?0+$/, "") : s;
+}
+
 interface TradeState {
   solInput: string;
   multiQuote: MultiAdapterQuote | null;
@@ -50,6 +68,7 @@ export function buildTradePanel(
   wallet: WalletState,
   heldBalance: number = 0,
   solBalance: number | null = null,
+  decimals: number | null = null,
 ): HTMLElement {
   const el = document.createElement("div");
   el.style.cssText = `padding:12px 16px 16px;font-family:${DS.font};`;
@@ -63,12 +82,12 @@ export function buildTradePanel(
     signSuccess: null,
     error: null,
     activeTab: "buy",
-    sellInput: heldBalance > 0 ? heldBalance.toFixed(4) : "0",
+    sellInput: balanceInput(heldBalance, decimals),
     sellQuote: null,
   };
 
   function render(): void {
-    el.innerHTML = buildTradeHTML(ticker, state, wallet, heldBalance, solBalance);
+    el.innerHTML = buildTradeHTML(ticker, state, wallet, heldBalance, solBalance, decimals);
 
     // Buy tab events
     el.querySelector("#qd-tab-buy")?.addEventListener("click", () => {
@@ -124,7 +143,7 @@ export function buildTradePanel(
     el.querySelector("#qd-sell-max")?.addEventListener("click", () => {
       const sellEl = el.querySelector<HTMLInputElement>("#qd-sell-amount");
       if (sellEl) {
-        sellEl.value = heldBalance.toFixed(4);
+        sellEl.value = balanceInput(heldBalance, decimals);
         state = { ...state, sellInput: sellEl.value, sellQuote: null, signSuccess: null, signError: null };
         void fetchSellQuote();
       }
@@ -177,13 +196,19 @@ export function buildTradePanel(
     render();
   }
 
+  const sellAmountRaw = (): number | null =>
+    decimals === null ? null : toRawAmount(state.sellInput, decimals);
+
   async function fetchSellQuote(): Promise<void> {
-    const amount = parseFloat(state.sellInput || "0");
-    if (amount <= 0) return;
+    const amountRaw = sellAmountRaw();
+    if (amountRaw === null) {
+      state = { ...state, sellQuote: null, error: decimals === null ? "Token details unavailable. Reopen and try again." : "Enter a valid amount" };
+      render();
+      return;
+    }
     state = { ...state, loading: true, error: null, sellQuote: null, signSuccess: null, signError: null };
     render();
     try {
-      const amountRaw = Math.floor(amount * 1_000_000); // assume 6 decimals; caller should pass decimals in a future task
       const result = await sendBg<MultiAdapterQuote>({
         type: "quote_multi",
         inputMint: outputMint,
@@ -198,16 +223,16 @@ export function buildTradePanel(
   }
 
   async function executeSell(): Promise<void> {
-    if (!wallet.connected || !wallet.address) return;
+    const amountRaw = sellAmountRaw();
+    if (!wallet.connected || !wallet.address || amountRaw === null) return;
     state = { ...state, signing: true, signError: null, signSuccess: null };
     render();
     try {
-      const amount = parseFloat(state.sellInput || "0");
       const result = await sendBg<SwapResult>({
         type: "execute_swap",
         inputMint: outputMint,
         outputMint: SOL_MINT,
-        amountLamports: Math.floor(amount * 1_000_000), // assume 6 decimals; caller should pass decimals in a future task
+        amountLamports: amountRaw,
         walletAddress: wallet.address,
       });
       const explorer = result.explorer.startsWith("https://") ? result.explorer : "#";
@@ -266,13 +291,13 @@ const TRADE_CSS = `
   .qd-tr-swap:disabled { opacity:0.5; cursor:not-allowed; }
 </style>`;
 
-function quoteList(q: MultiAdapterQuote | null, loading: boolean, decimals: number, unit: string): string {
+function quoteList(q: MultiAdapterQuote | null, loading: boolean, decimals: number | null, unit: string): string {
   if (q) {
     const head = `<div class="qd-tr-quote qd-tr-head"><span>Route</span><span class="qd-tr-out">${esc(unit)}</span><span class="qd-tr-impact">Impact</span></div>`;
     return head + q.all.map((r, i) => `
       <div class="qd-tr-quote${i === 0 ? " best" : ""}">
-        <span class="qd-tr-route">${esc(r.routeLabel)}</span>
-        <span class="qd-tr-out">${fmtAmount(Number(parseOutputAmount(r.outAmount, decimals)))}</span>
+        <span class="qd-tr-route">${esc(r.routeLabel)}${r.adapter === "jupiter" ? "" : " (compare)"}</span>
+        <span class="qd-tr-out">${decimals === null ? "—" : fmtAmount(Number(parseOutputAmount(r.outAmount, decimals)))}</span>
         <span class="qd-tr-impact" title="Price impact">${r.priceImpactPct.toFixed(2)}%</span>
       </div>`).join("");
   }
@@ -294,6 +319,7 @@ export function buildTradeHTML(
   wallet: WalletState,
   heldBalance: number = 0,
   solBalance: number | null = null,
+  decimals: number | null = null,
 ): string {
   const showSell = heldBalance > 0;
 
@@ -348,7 +374,7 @@ ${tabBar}
     ${solBalance !== null ? `<button id="qd-trade-max" class="qd-tr-max" title="Balance minus ${SOL_FEE_RESERVE} SOL for fees">Max</button>` : ""}
   </div>
 </div>
-<div class="qd-tr-quotes">${quoteList(state.multiQuote, state.loading, 6, ticker)}</div>
+<div class="qd-tr-quotes">${quoteList(state.multiQuote, state.loading, decimals, ticker)}</div>
 ${errorLine}
 ${statusLine(state, "Swap")}
 <button id="qd-trade-swap" class="qd-tr-swap" ${state.signing ? "disabled" : ""}>${esc(swapLabel)}</button>
