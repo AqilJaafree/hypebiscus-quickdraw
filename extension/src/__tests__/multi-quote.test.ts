@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { rankQuotes } from "../multi-quote-utils";
+import { fromJupiterQuote, rankQuotes } from "../multi-quote-utils";
 import type { AdapterQuote } from "../types";
 
 describe("rankQuotes: the executable quote is always first", () => {
@@ -45,4 +45,13 @@ describe("rankQuotes: nothing executable", () => {
     expect(rankQuotes([ray])).toEqual([]);
     expect(rankQuotes([empty, ray])).toEqual([]);
   });
+});
+
+describe("fromJupiterQuote", () => {
+  it("converts the impact fraction to percent and keeps the fee", () => {
+    const q = fromJupiterQuote({ outAmount: "10", priceImpactPct: "0.8996", platformFee: { feeBps: 50 } });
+    expect(q.priceImpactPct).toBeCloseTo(89.96);
+    expect(q).toMatchObject({ outAmount: "10", feeBps: 50, routeLabel: "Jupiter" });
+  });
+  it("defaults to no fee", () => expect(fromJupiterQuote({ outAmount: "10", platformFee: null }).feeBps).toBe(0));
 });

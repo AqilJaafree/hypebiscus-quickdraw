@@ -299,7 +299,8 @@ function quoteList(q: MultiAdapterQuote | null, loading: boolean, decimals: numb
         <span class="qd-tr-route">${esc(r.routeLabel)}${r.adapter === "jupiter" ? "" : " (compare)"}</span>
         <span class="qd-tr-out">${decimals === null ? "—" : fmtAmount(Number(parseOutputAmount(r.outAmount, decimals)))}</span>
         <span class="qd-tr-impact" title="Price impact">${r.priceImpactPct.toFixed(2)}%</span>
-      </div>`).join("");
+      </div>`).join("") + (q.best.feeBps
+        ? `<div class="qd-tr-hint">Includes ${q.best.feeBps / 100}% Quickdraw fee</div>` : "");
   }
   return `<div class="qd-tr-hint">${loading ? "Fetching quotes…" : "Enter an amount to see quotes"}</div>`;
 }

@@ -3,7 +3,7 @@ import {
   makeApi, listAlerts, createAlert, deleteAlert, listWatch, addWatch, removeWatch,
   migrateLocalData, ensurePushSubscription, parsePushPayload,
 } from "./alerts-api";
-import { rankQuotes } from "./multi-quote-utils";
+import { fromJupiterQuote, rankQuotes, type JupiterQuoteRaw } from "./multi-quote-utils";
 import type {
   BgRequest, BgResponse, SafetyScore, TokenData, TokenMarket, TokenPrice,
   WalletState, PriceAlert, WatchItem, WatchItemWithPrice, SkillSettings,
@@ -642,17 +642,7 @@ async function handleMessage(
       const quotes: AdapterQuote[] = [];
 
       if (jupiterResult.status === "fulfilled") {
-        const jup = jupiterResult.value as {
-          outAmount: string;
-          priceImpactPct: number;
-          routePlan?: Array<{ swapInfo: { label: string } }>;
-        };
-        quotes.push({
-          adapter: "jupiter",
-          outAmount: jup.outAmount ?? "0",
-          priceImpactPct: Number(jup.priceImpactPct ?? 0),
-          routeLabel: jup.routePlan?.[0]?.swapInfo?.label ?? "Jupiter",
-        });
+        quotes.push(fromJupiterQuote(jupiterResult.value as JupiterQuoteRaw));
       }
 
       if (raydiumResult.status === "fulfilled" && raydiumResult.value) {

@@ -53,6 +53,8 @@ export interface AdapterQuote {
   outAmount: string;
   priceImpactPct: number;
   routeLabel: string;
+  /** Quickdraw fee already deducted from outAmount, in basis points. */
+  feeBps?: number;
 }
 
 export interface MultiAdapterQuote {

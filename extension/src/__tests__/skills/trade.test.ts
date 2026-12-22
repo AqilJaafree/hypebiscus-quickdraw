@@ -177,3 +177,18 @@ describe("sell flow", () => {
     vi.unstubAllGlobals();
   });
 });
+
+describe("fee disclosure", () => {
+  const html = (feeBps?: number): string => {
+    const q = { adapter: "jupiter" as const, outAmount: "1000000", priceImpactPct: 0, routeLabel: "J", feeBps };
+    return buildTradeHTML("T", {
+      solInput: "1", multiQuote: { best: q, all: [q] }, loading: false, signing: false, signError: null,
+      signSuccess: null, error: null, activeTab: "buy", sellInput: "0", sellQuote: null,
+    }, { address: "W", adapter: "injected", connected: true }, 0, null, 6);
+  };
+  it("states the fee when the quote carries one", () => expect(html(50)).toContain("Includes 0.5% Quickdraw fee"));
+  it("says nothing when no fee is charged", () => {
+    expect(html(0)).not.toContain("Quickdraw fee");
+    expect(html()).not.toContain("Quickdraw fee");
+  });
+});
