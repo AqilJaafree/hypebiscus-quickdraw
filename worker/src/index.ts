@@ -457,6 +457,12 @@ async function handleAiDeepExtension(req: Request, env: Env): Promise<Response> 
 
 // ─────────────────────────── Reown auth page ─────────────────────────────────
 
+// The desktop app's local callback server; nothing else may receive the address.
+const LOCAL_CALLBACK = /^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}$/;
+
+/** A JS string literal that also can't close the surrounding <script>. */
+const jsString = (s: string): string => JSON.stringify(s ?? "").replace(/</g, "\\u003c");
+
 function authPage(callbackUrl: string, projectId: string): string {
   return `<!DOCTYPE html>
 <html lang="en">
@@ -499,8 +505,8 @@ function authPage(callbackUrl: string, projectId: string): string {
 </div>
 
 <script>
-  const CALLBACK = '${callbackUrl}';
-  const PROJECT_ID = '${projectId}';
+  const CALLBACK = ${jsString(callbackUrl)};
+  const PROJECT_ID = ${jsString(projectId)};
 
   function setStatus(msg) { document.getElementById('status').textContent = msg; }
   function setErr(msg)    { document.getElementById('err').textContent = msg; }
@@ -566,8 +572,12 @@ export default {
     // Reown email login page — no HMAC needed, opened in user's browser
     if (url.pathname === "/auth") {
       const callback = url.searchParams.get("callback") ?? "";
+      if (callback && !LOCAL_CALLBACK.test(callback)) return err("Invalid callback", 400);
       return new Response(authPage(callback, env.REOWN_PROJECT_ID), {
-        headers: { "Content-Type": "text/html; charset=utf-8" },
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+        },
       });
     }
 
