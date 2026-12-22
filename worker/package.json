@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@reown/appkit": "^1.8.19",
-    "@reown/appkit-adapter-solana": "^1.8.19"
+    "@reown/appkit-adapter-solana": "^1.8.19",
+    "@solana/addresses": "5.5.1"
   }
 }

@@ -15,7 +15,7 @@
  *   GET  /market/pulse               → SOL price + Fear & Greed (cached 5min)
  *   GET  /transcribe-token           → AssemblyAI temporary JWT
  *   GET  /defi/jupiter-strict        → Jupiter strict token list lookup
- *   GET  /defi/jupiter/quote         → Jupiter swap/v1 /quote proxy
+ *   GET  /defi/jupiter/quote         → Jupiter swap/v1 /quote proxy (adds the 0.5% fee, see fees.ts)
  *   POST /defi/jupiter/swap          → Jupiter swap/v1 /swap (builds the quote when given mints)
  *   GET  /defi/jupiter/price         → Jupiter price/v3, returned in the v2 `{ data }` shape
  *   GET  /defi/safety/rugcheck       → RugCheck report proxy
@@ -30,6 +30,7 @@ import { isRailwayPath, proxyToRailway } from "./railway";
 import { fetchSignals, parseSignalsRequest } from "./jev";
 import { buildNarrationBody, parseNarrationRequest } from "./narration";
 import { buildDeepBody, parseDeepRequest } from "./deep";
+import { PLATFORM_FEE_BPS, pickFeeAccount } from "./fees";
 
 export interface Env {
   ANTHROPIC_API_KEY: string;
@@ -41,6 +42,7 @@ export interface Env {
   OPENROUTER_API_KEY?: string;
   RAILWAY_URL?: string;              // public URL of the Railway alerts service
   RAILWAY_INTERNAL_SECRET?: string;  // signs Worker → Railway requests
+  REFERRAL_JUP?: string;             // Jupiter referral account; swap fees go to its token accounts
   RATE_LIMIT_KV: KVNamespace;   // market-pulse cache only
   RATE_LIMITER: RateLimit;      // Workers Rate Limiting binding (wrangler.toml [[ratelimits]])
 }
@@ -238,8 +240,19 @@ async function handleJupiterStrictCheck(url: URL): Promise<Response> {
   return json({ listed });
 }
 
-async function handleJupiterQuote(url: URL): Promise<Response> {
-  const params = url.searchParams.toString();
+function feeAccountFor(env: Env, inputMint: unknown, outputMint: unknown): Promise<string | null> {
+  if (typeof inputMint !== "string" || typeof outputMint !== "string") return Promise.resolve(null);
+  return pickFeeAccount(env.REFERRAL_JUP, inputMint, outputMint, alchemySolanaUrl(env.ALCHEMY_API_KEY));
+}
+
+// The fee is set here, never by the client: a quote carries platformFeeBps
+// only when /swap can supply a matching feeAccount for the same pair.
+async function handleJupiterQuote(url: URL, env: Env): Promise<Response> {
+  const params = new URLSearchParams(url.searchParams);
+  params.delete("platformFeeBps");
+  if (await feeAccountFor(env, params.get("inputMint"), params.get("outputMint"))) {
+    params.set("platformFeeBps", String(PLATFORM_FEE_BPS));
+  }
   const upstream = await fetch(`${JUPITER_SWAP_API}/quote?${params}`);
   const data = await upstream.json();
   return json(data, upstream.status);
@@ -277,11 +290,20 @@ function parseSwapFromMints(body: Record<string, unknown>): SwapFromMints | stri
 //  - { quoteResponse, userPublicKey, ... }   → passed through to Jupiter as-is
 //  - { inputMint, outputMint, amount, slippageBps, userPublicKey }
 //      (extension) → quote + swap here, returns { txBase64, lastValidBlockHeight }
-async function handleJupiterSwap(req: Request): Promise<Response> {
+async function handleJupiterSwap(req: Request, env: Env): Promise<Response> {
   const body = await req.json<Record<string, unknown>>().catch(() => null);
   if (!body) return err("Invalid JSON body");
 
   if (body.quoteResponse) {
+    // A quote from our /quote may carry a platform fee; Jupiter then needs the
+    // matching feeAccount, which only the worker supplies.
+    delete body.feeAccount;
+    const q = body.quoteResponse as { inputMint?: unknown; outputMint?: unknown; platformFee?: { feeBps?: unknown } | null };
+    if (Number(q.platformFee?.feeBps ?? 0) > 0) {
+      const feeAccount = await feeAccountFor(env, q.inputMint, q.outputMint);
+      if (!feeAccount) return err("Fee account unavailable for this pair; request a new quote", 409);
+      body.feeAccount = feeAccount;
+    }
     const upstream = await fetch(`${JUPITER_SWAP_API}/swap`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -299,6 +321,8 @@ async function handleJupiterSwap(req: Request): Promise<Response> {
     amount: String(parsed.amount),
     slippageBps: String(parsed.slippageBps),
   });
+  const feeAccount = await feeAccountFor(env, parsed.inputMint, parsed.outputMint);
+  if (feeAccount) params.set("platformFeeBps", String(PLATFORM_FEE_BPS));
   const quoteResp = await fetch(`${JUPITER_SWAP_API}/quote?${params}`);
   const quote = await quoteResp.json<Record<string, unknown>>();
   if (!quoteResp.ok || quote.error) {
@@ -312,6 +336,7 @@ async function handleJupiterSwap(req: Request): Promise<Response> {
       quoteResponse: quote,
       userPublicKey: parsed.userPublicKey,
       dynamicComputeUnitLimit: true,
+      ...(feeAccount ? { feeAccount } : {}),
     }),
   });
   const swap = await swapResp.json<{ swapTransaction?: string; lastValidBlockHeight?: number; error?: string }>();
@@ -569,7 +594,7 @@ export default {
         return handleAiSignals(req, env);
       }
       if (url.pathname === "/defi/jupiter/quote") {
-        return handleJupiterQuote(url);
+        return handleJupiterQuote(url, env);
       }
       if (url.pathname === "/defi/jupiter/price") {
         return handleJupiterPrice(url);
@@ -579,7 +604,7 @@ export default {
         return handlePortfolio(url, env);
       }
       if (url.pathname === "/defi/jupiter/swap" && req.method === "POST") {
-        return handleJupiterSwap(req);
+        return handleJupiterSwap(req, env);
       }
       if (isRailwayPath(url.pathname)) {
         return proxyToRailway(req, url, env);
@@ -607,8 +632,8 @@ export default {
     if (path === "/market/pulse"              ) return handleMarketPulse(env);
     if (path === "/transcribe-token"          ) return handleTranscribeToken(env);
     if (path === "/defi/jupiter-strict"       ) return handleJupiterStrictCheck(url);
-    if (path === "/defi/jupiter/quote"        ) return handleJupiterQuote(url);
-    if (path === "/defi/jupiter/swap" && method === "POST") return handleJupiterSwap(req);
+    if (path === "/defi/jupiter/quote"        ) return handleJupiterQuote(url, env);
+    if (path === "/defi/jupiter/swap" && method === "POST") return handleJupiterSwap(req, env);
     if (path === "/defi/jupiter/price"        ) return handleJupiterPrice(url);
     if (path === "/defi/safety/rugcheck"      ) return handleRugcheck(url);
     if (path === "/defi/token" || path === "/defi/helius/token") return handleToken(url, env);
