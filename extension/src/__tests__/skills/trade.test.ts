@@ -192,3 +192,14 @@ describe("fee disclosure", () => {
     expect(html()).not.toContain("Quickdraw fee");
   });
 });
+
+describe("connect from the trade panel", () => {
+  it("asks the background to open the wallet page", () => {
+    const send = vi.fn();
+    vi.stubGlobal("chrome", { runtime: { sendMessage: send } });
+    const el = buildTradePanel("MINT", "T", { address: null, adapter: null, connected: false });
+    el.querySelector<HTMLButtonElement>("#qd-trade-swap")!.click();
+    expect(send.mock.calls[0][0]).toEqual({ type: "connect_wallet_reown" });
+    vi.unstubAllGlobals();
+  });
+});

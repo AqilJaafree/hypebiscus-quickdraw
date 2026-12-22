@@ -561,6 +561,14 @@ async function handleMessage(
       return;
     }
 
+    if (msg.type === "open_settings") {
+      // openPopup needs Chrome 127+ and a focused window; a tab always works.
+      try { await chrome.action.openPopup(); }
+      catch { await chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") }); }
+      respond({ ok: true, data: null });
+      return;
+    }
+
     if (msg.type === "connect_wallet_reown") {
       // Open the hosted connect page (https://) so injected wallets like Phantom are visible.
       // The page posts wallet state back via window.postMessage; content.ts relays it to background.
@@ -591,7 +599,7 @@ async function handleMessage(
         target: { tabId: tab.id },
         world: "MAIN",
         func: async (): Promise<{ ok: boolean; address?: string; error?: string }> => {
-          const w = window as Record<string, unknown>;
+          const w = window as unknown as Record<string, unknown>;
           type Provider = {
             isPhantom?: boolean; isSolflare?: boolean;
             publicKey?: { toString(): string };
@@ -792,11 +800,11 @@ async function handleMessage(
       const signerResults = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
         world: "MAIN",
-        func: (txBase64: string): Promise<SignResult> => {
-          type SignFn = (txBase64: string) => Promise<SignResult>;
-          return ((window as Record<string, unknown>).__QD_SIGN__ as SignFn)(txBase64);
+        func: (txBase64: string, address: string): Promise<SignResult> => {
+          type SignFn = (txBase64: string, address: string) => Promise<SignResult>;
+          return ((window as unknown as Record<string, unknown>).__QD_SIGN__ as SignFn)(txBase64, address);
         },
-        args: [txBase64],
+        args: [txBase64, msg.walletAddress],
       });
 
       const signerResult = signerResults[0]?.result as SignResult | undefined;

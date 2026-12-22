@@ -126,7 +126,7 @@ export function buildTradePanel(
     el.querySelector("#qd-trade-swap")?.addEventListener("click", () => {
       if (state.signing) return;
       if (!wallet.connected) {
-        chrome.runtime.sendMessage({ type: "OPEN_POPUP" });
+        connectWallet();
         return;
       }
       if (state.multiQuote) void executeSwap();
@@ -150,9 +150,17 @@ export function buildTradePanel(
     });
     el.querySelector("#qd-sell-btn")?.addEventListener("click", () => {
       if (state.signing) return;
-      if (!wallet.connected) { void chrome.runtime.sendMessage({ type: "OPEN_POPUP" }); return; }
+      if (!wallet.connected) { connectWallet(); return; }
       if (state.sellQuote) void executeSell();
       else void fetchSellQuote();
+    });
+  }
+
+  // Opens the hosted connect page; the popup rebuilds this panel once connected.
+  function connectWallet(): void {
+    sendBg({ type: "connect_wallet_reown" }).catch(() => {
+      state = { ...state, error: "Couldn't open the wallet page. Refresh this tab and try again." };
+      render();
     });
   }
 

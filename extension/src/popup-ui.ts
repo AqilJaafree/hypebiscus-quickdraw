@@ -1,4 +1,4 @@
-import type { TokenData, WalletState, PortfolioItem } from "./types";
+import type { SkillSettings, TokenData, WalletState, PortfolioItem } from "./types";
 import { DS, ICON, safetyColor, sentenceCase, fmtUsd, ensureFonts } from "./styles";
 import { sendBg } from "./shared";
 import { buildTradePanel, SOL_MINT } from "./skills/trade";
@@ -84,6 +84,7 @@ export function createPopup(opts: PopupOptions): PopupController {
   shadow.getElementById("qd-deep")?.addEventListener("click", () => controller.showDeepPanel());
   shadow.getElementById("qd-watch")?.addEventListener("click", () => void controller.toggleWatch());
   void controller.loadWatchState();
+  void controller.applySettings();
   return controller;
 }
 
@@ -267,6 +268,14 @@ export class PopupController {
     btn.setAttribute("aria-pressed", String(this.watching));
   }
 
+  /** The "Jupiter Swap" switch in settings: off removes Buy. */
+  async applySettings(): Promise<void> {
+    try {
+      const s = await sendBg<SkillSettings>({ type: "get_skill_settings" });
+      if (s.trade === false) this.shadow.getElementById("qd-buy")?.remove();
+    } catch { /* settings unavailable — keep the default */ }
+  }
+
   async loadWatchState(): Promise<void> {
     try {
       const list = await sendBg<Array<{ mint: string }>>({ type: "list_watchlist" });
@@ -304,8 +313,25 @@ export class PopupController {
     if (wrap) { wrap.innerHTML = ""; wrap.appendChild(panel); }
   }
 
+  private walletWatch: ((c: Record<string, chrome.storage.StorageChange>, area: string) => void) | null = null;
+
+  /** Rebuild the open trade panel when a wallet connects in another tab. */
+  private watchWallet(outputMint: string, ticker: string, current: WalletState): void {
+    if (this.walletWatch) chrome.storage.onChanged.removeListener(this.walletWatch);
+    const listener = (changes: Record<string, chrome.storage.StorageChange>, area: string): void => {
+      if (!this.host.isConnected) { chrome.storage.onChanged.removeListener(listener); return; }
+      if (area !== "local" || !changes.wallet) return;
+      const next = (changes.wallet.newValue ?? { address: null, adapter: null, connected: false }) as WalletState;
+      if (next.address === current.address && next.connected === current.connected) return;
+      void this.showTradePanel(outputMint, ticker, next);
+    };
+    this.walletWatch = listener;
+    chrome.storage.onChanged.addListener(listener);
+  }
+
   async showTradePanel(outputMint: string, ticker: string, wallet: WalletState): Promise<void> {
     this.isTrading = true;
+    this.watchWallet(outputMint, ticker, wallet);
     // Look up held balance for this token
     let heldBalance = 0;
     let decimals = this.token?.market.decimals ?? null;

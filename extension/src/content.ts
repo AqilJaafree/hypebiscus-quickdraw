@@ -105,7 +105,7 @@ async function triggerAddress(address: string, rawX: number, rawY: number, sourc
       y,
       callbacks: {
         onDismiss: () => { if (activeController === c) dismissActivePopup(); },
-        onGear: () => { chrome.runtime.sendMessage({ type: "OPEN_POPUP" }).catch(() => {}); },
+        onGear: () => { sendBg({ type: "open_settings" }).catch(() => {}); },
         onBuy: () => {
           const ticker = tokenData?.price?.symbol ?? address.slice(0, 6);
           chrome.storage.local.get("wallet").then(({ wallet }) => {

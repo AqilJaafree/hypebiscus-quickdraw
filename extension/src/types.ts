@@ -174,6 +174,7 @@ export type BgRequest =
       tokenName: string | null; tokenSymbol: string | null; jupiterVerified: boolean }
   | { type: "connect_wallet_reown"; logout?: boolean }
   | { type: "connect_wallet_injected" }
+  | { type: "open_settings" }
   | { type: "execute_swap"; inputMint: string; outputMint: string; amountLamports: number; walletAddress: string }
   // From the hosted sign page (quickdraw-auth.pages.dev) via the content-script relay:
   | { type: "sign_get_pending" }
