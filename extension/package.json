@@ -1,6 +1,6 @@
 {
   "name": "quickdraw-extension",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "scripts": {
     "build": "esbuild src/content.ts src/background.ts src/signer.ts --bundle --outdir=dist --target=chrome111 --format=esm --define:__WORKER_URL__='\"http://localhost:8787\"' --define:__EXTENSION_SECRET__='\"dev-extension-secret-change-in-prod\"' && esbuild src/popup.ts --bundle --outdir=dist --splitting --target=chrome111 --format=esm",
