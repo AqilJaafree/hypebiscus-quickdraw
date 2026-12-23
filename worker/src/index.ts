@@ -22,6 +22,7 @@
  *   GET  /defi/token                 → Alchemy DAS token metadata (alias /defi/helius/token)
  *   *    /alerts, /watchlist, /push, /import → signed proxy to the Railway service (extension auth + X-QD-Install)
  *   GET  /defi/portfolio             → Alchemy RPC balances + Jupiter prices (alias /defi/helius/portfolio)
+ *   GET  /defi/tx-status             → whether a sent swap landed (Alchemy RPC)
  *   POST /ai/signals                 → Jev Router (OpenRouter) context signals for a detected address
  */
 
@@ -30,6 +31,7 @@ import { isRailwayPath, proxyToRailway } from "./railway";
 import { fetchSignals, parseSignalsRequest } from "./jev";
 import { buildNarrationBody, parseNarrationRequest } from "./narration";
 import { buildDeepBody, parseDeepRequest } from "./deep";
+import { getTxStatus, isSignature } from "./tx-status";
 import { PLATFORM_FEE_BPS, pickFeeAccount } from "./fees";
 
 export interface Env {
@@ -416,6 +418,16 @@ async function handlePortfolio(url: URL, env: Env): Promise<Response> {
   }
 }
 
+async function handleTxStatus(url: URL, env: Env): Promise<Response> {
+  const signature = url.searchParams.get("signature");
+  if (!isSignature(signature)) return err("valid signature param required");
+  try {
+    return json(await getTxStatus(signature, alchemySolanaUrl(env.ALCHEMY_API_KEY)));
+  } catch {
+    return err("Status unavailable", 502);
+  }
+}
+
 async function handleAiSignals(req: Request, env: Env): Promise<Response> {
   if (!env.OPENROUTER_API_KEY) return err("Signals unavailable", 503);
   const parsed = parseSignalsRequest(await req.json<Record<string, unknown>>());
@@ -612,6 +624,9 @@ export default {
       // /defi/helius/portfolio: alias kept for extension builds ≤ v0.1.1.
       if (url.pathname === "/defi/portfolio" || url.pathname === "/defi/helius/portfolio") {
         return handlePortfolio(url, env);
+      }
+      if (url.pathname === "/defi/tx-status") {
+        return handleTxStatus(url, env);
       }
       if (url.pathname === "/defi/jupiter/swap" && req.method === "POST") {
         return handleJupiterSwap(req, env);
