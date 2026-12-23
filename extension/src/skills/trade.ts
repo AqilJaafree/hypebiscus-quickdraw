@@ -1,11 +1,22 @@
 import { DS, ICON, brutal, fmtAmount } from "../styles";
 import { sendBg, esc } from "../shared";
-import type { MultiAdapterQuote, WalletState, SwapResult } from "../types";
+import type { MultiAdapterQuote, WalletState, SwapResult, TxStatus } from "../types";
 
 export const SOL_MINT = "So11111111111111111111111111111111111111112";
 /** SOL left in the wallet on Max, for network fees and new token-account rent. */
 export const SOL_FEE_RESERVE = 0.01;
 const LAMPORTS_PER_SOL = 1_000_000_000;
+
+export const SLIPPAGE_OPTIONS_BPS = [50, 100, 300] as const;
+const DEFAULT_SLIPPAGE_BPS = 50;
+/** Price impact, in percent, that shows a warning / needs a second click. */
+export const IMPACT_WARN_PCT = 5;
+export const IMPACT_CONFIRM_PCT = 15;
+/** An older quote is refreshed for the user to check, not executed. */
+const QUOTE_MAX_AGE_MS = 30_000;
+/** A Jupiter transaction can no longer land after roughly this long. */
+const CONFIRM_TIMEOUT_MS = 90_000;
+const CONFIRM_POLL_MS = 2_000;
 
 export function formatSolAmount(sol: number): string {
   return sol.toFixed(4);
@@ -31,6 +42,24 @@ export function parseOutputAmount(rawAmount: string, decimals: number): string {
   return `${whole}.${frac}`;
 }
 
+/**
+ * What the user typed, in base units. String math, so floats can't round it up.
+ * Null when invalid, zero, or too large for the swap API.
+ */
+export function toRawAmount(input: string, decimals: number): number | null {
+  const m = /^(\d*)(?:\.(\d*))?$/.exec(input.trim());
+  if (!m) return null;
+  const raw = Number((m[1] || "0") + (m[2] ?? "").slice(0, decimals).padEnd(decimals, "0"));
+  return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+}
+
+/** A balance as an exact input value: "100.12345", never rounded up. */
+function balanceInput(balance: number, decimals: number | null): string {
+  if (!(balance > 0)) return "0";
+  const s = balance.toFixed(decimals ?? 4);
+  return s.includes(".") ? s.replace(/\.?0+$/, "") : s;
+}
+
 interface TradeState {
   solInput: string;
   multiQuote: MultiAdapterQuote | null;
@@ -42,6 +71,11 @@ interface TradeState {
   activeTab: "buy" | "sell";
   sellInput: string;
   sellQuote: MultiAdapterQuote | null;
+  slippageBps?: number;
+  /** The user clicked once on a high-impact swap; the next click executes it. */
+  impactAck?: boolean;
+  /** Progress of the sent transaction; "unknown" when it never showed up. */
+  txStatus?: "confirming" | "confirmed" | "unknown";
 }
 
 export function buildTradePanel(
@@ -50,6 +84,7 @@ export function buildTradePanel(
   wallet: WalletState,
   heldBalance: number = 0,
   solBalance: number | null = null,
+  decimals: number | null = null,
 ): HTMLElement {
   const el = document.createElement("div");
   el.style.cssText = `padding:12px 16px 16px;font-family:${DS.font};`;
@@ -63,12 +98,39 @@ export function buildTradePanel(
     signSuccess: null,
     error: null,
     activeTab: "buy",
-    sellInput: heldBalance > 0 ? heldBalance.toFixed(4) : "0",
+    sellInput: balanceInput(heldBalance, decimals),
     sellQuote: null,
+    slippageBps: DEFAULT_SLIPPAGE_BPS,
   };
+  let quoteSeq = 0;  // only the latest quote request may update the panel
+  let quotedAt = 0;
+
+  void loadSlippage().then(bps => { if (bps !== state.slippageBps) setSlippage(bps); });
+
+  function setSlippage(bps: number): void {
+    state = { ...state, slippageBps: bps, impactAck: false };
+    if (activeQuote()) refreshQuote();
+    else render();
+  }
+  const activeQuote = (): MultiAdapterQuote | null => state.activeTab === "sell" ? state.sellQuote : state.multiQuote;
+  const refreshQuote = (): void => { void (state.activeTab === "sell" ? fetchSellQuote() : fetchQuote()); };
+  const isBusy = (): boolean => state.signing || state.txStatus === "confirming";
+
+  /** Whether this click may execute the shown quote. */
+  function readyToExecute(): boolean {
+    const quote = activeQuote();
+    if (!quote) { refreshQuote(); return false; }
+    if (Date.now() - quotedAt > QUOTE_MAX_AGE_MS) { refreshQuote(); return false; }
+    if (quote.best.priceImpactPct >= IMPACT_CONFIRM_PCT && !state.impactAck) {
+      state = { ...state, impactAck: true };
+      render();
+      return false;
+    }
+    return true;
+  }
 
   function render(): void {
-    el.innerHTML = buildTradeHTML(ticker, state, wallet, heldBalance, solBalance);
+    el.innerHTML = buildTradeHTML(ticker, state, wallet, heldBalance, solBalance, decimals);
 
     // Buy tab events
     el.querySelector("#qd-tab-buy")?.addEventListener("click", () => {
@@ -105,13 +167,12 @@ export function buildTradePanel(
     });
 
     el.querySelector("#qd-trade-swap")?.addEventListener("click", () => {
-      if (state.signing) return;
+      if (isBusy()) return;
       if (!wallet.connected) {
-        chrome.runtime.sendMessage({ type: "OPEN_POPUP" });
+        connectWallet();
         return;
       }
-      if (state.multiQuote) void executeSwap();
-      else void fetchQuote();
+      if (readyToExecute()) void executeSwap();
     });
 
     // Sell panel events
@@ -124,102 +185,141 @@ export function buildTradePanel(
     el.querySelector("#qd-sell-max")?.addEventListener("click", () => {
       const sellEl = el.querySelector<HTMLInputElement>("#qd-sell-amount");
       if (sellEl) {
-        sellEl.value = heldBalance.toFixed(4);
+        sellEl.value = balanceInput(heldBalance, decimals);
         state = { ...state, sellInput: sellEl.value, sellQuote: null, signSuccess: null, signError: null };
         void fetchSellQuote();
       }
     });
     el.querySelector("#qd-sell-btn")?.addEventListener("click", () => {
-      if (state.signing) return;
-      if (!wallet.connected) { void chrome.runtime.sendMessage({ type: "OPEN_POPUP" }); return; }
-      if (state.sellQuote) void executeSell();
-      else void fetchSellQuote();
+      if (isBusy()) return;
+      if (!wallet.connected) { connectWallet(); return; }
+      if (readyToExecute()) void executeSell();
     });
+
+    el.querySelectorAll<HTMLButtonElement>("[data-slippage]").forEach(b => b.addEventListener("click", () => {
+      if (isBusy()) return;
+      const bps = Number(b.dataset.slippage);
+      void saveSlippage(bps);
+      setSlippage(bps);
+    }));
+  }
+
+  // Opens the hosted connect page; the popup rebuilds this panel once connected.
+  function connectWallet(): void {
+    sendBg({ type: "connect_wallet_reown" }).catch(() => {
+      state = { ...state, error: "Couldn't open the wallet page. Refresh this tab and try again." };
+      render();
+    });
+  }
+
+  async function requestQuote(key: "multiQuote" | "sellQuote", inputMint: string, outMint: string, amount: number): Promise<void> {
+    const seq = ++quoteSeq;
+    state = { ...state, loading: true, error: null, [key]: null, impactAck: false, signSuccess: null, signError: null, txStatus: undefined };
+    render();
+    try {
+      const result = await sendBg<MultiAdapterQuote>({
+        type: "quote_multi", inputMint, outputMint: outMint, amountLamports: amount,
+        slippageBps: state.slippageBps ?? DEFAULT_SLIPPAGE_BPS,
+      });
+      if (seq !== quoteSeq) return;
+      quotedAt = Date.now();
+      state = { ...state, loading: false, [key]: result, error: null };
+    } catch (err: unknown) {
+      if (seq !== quoteSeq) return;
+      state = { ...state, loading: false, error: err instanceof Error ? err.message : "Quote failed" };
+    }
+    render();
+  }
+
+  async function execute(inputMint: string, outMint: string, amount: number): Promise<void> {
+    if (!wallet.address) return;
+    state = { ...state, signing: true, signError: null, signSuccess: null, txStatus: undefined };
+    render();
+    try {
+      const result = await sendBg<SwapResult>({
+        type: "execute_swap", inputMint, outputMint: outMint, amountLamports: amount,
+        walletAddress: wallet.address, slippageBps: state.slippageBps ?? DEFAULT_SLIPPAGE_BPS,
+      });
+      const explorer = result.explorer.startsWith("https://") ? result.explorer : "#";
+      // Drop the used quote, so another swap always starts from a fresh one.
+      state = { ...state, signing: false, signSuccess: explorer, txStatus: "confirming", multiQuote: null, sellQuote: null, impactAck: false };
+      render();
+      await trackTx(result.signature, explorer);
+    } catch (err: unknown) {
+      state = { ...state, signing: false, signError: err instanceof Error ? err.message : "Swap failed" };
+      render();
+    }
+  }
+
+  async function trackTx(signature: string, explorer: string): Promise<void> {
+    const current = (): boolean => el.isConnected && state.signSuccess === explorer;
+    const deadline = Date.now() + CONFIRM_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      const tx = await sendBg<TxStatus>({ type: "swap_status", signature }).catch(() => null); // retry next round
+      if (!current()) return;
+      if (tx?.status === "confirmed") {
+        state = { ...state, txStatus: "confirmed" };
+        render();
+        return;
+      }
+      if (tx?.status === "failed") {
+        state = {
+          ...state, signSuccess: null, txStatus: undefined,
+          signError: tx.slippage
+            ? "Swap failed: the price moved past your slippage limit. Only the network fee was spent."
+            : "Swap failed on-chain. Only the network fee was spent.",
+        };
+        render();
+        return;
+      }
+      await new Promise(done => setTimeout(done, CONFIRM_POLL_MS));
+    }
+    if (!current()) return;
+    state = { ...state, txStatus: "unknown" };
+    render();
   }
 
   async function fetchQuote(): Promise<void> {
     const sol = parseFloat(state.solInput || "0");
-    if (sol <= 0) return;
-    state = { ...state, loading: true, error: null, multiQuote: null, signSuccess: null, signError: null };
-    render();
-    try {
-      const amountLamports = Math.floor(sol * LAMPORTS_PER_SOL);
-      const result = await sendBg<MultiAdapterQuote>({
-        type: "quote_multi",
-        inputMint: SOL_MINT,
-        outputMint,
-        amountLamports,
-      });
-      state = { ...state, loading: false, multiQuote: result, error: null };
-    } catch (err: unknown) {
-      state = { ...state, loading: false, error: err instanceof Error ? err.message : "Quote failed" };
-    }
-    render();
+    if (!(sol > 0)) return;
+    await requestQuote("multiQuote", SOL_MINT, outputMint, Math.floor(sol * LAMPORTS_PER_SOL));
   }
 
   async function executeSwap(): Promise<void> {
-    if (!wallet.connected || !wallet.address) return;
-    state = { ...state, signing: true, signError: null, signSuccess: null };
-    render();
-    try {
-      const result = await sendBg<SwapResult>({
-        type: "execute_swap",
-        inputMint: SOL_MINT,
-        outputMint,
-        amountLamports: Math.floor(parseFloat(state.solInput || "0") * LAMPORTS_PER_SOL),
-        walletAddress: wallet.address,
-      });
-      const explorer = result.explorer.startsWith("https://") ? result.explorer : "#";
-      state = { ...state, signing: false, signSuccess: explorer };
-    } catch (err: unknown) {
-      state = { ...state, signing: false, signError: err instanceof Error ? err.message : "Swap failed" };
-    }
-    render();
+    await execute(SOL_MINT, outputMint, Math.floor(parseFloat(state.solInput || "0") * LAMPORTS_PER_SOL));
   }
 
+  const sellAmountRaw = (): number | null =>
+    decimals === null ? null : toRawAmount(state.sellInput, decimals);
+
   async function fetchSellQuote(): Promise<void> {
-    const amount = parseFloat(state.sellInput || "0");
-    if (amount <= 0) return;
-    state = { ...state, loading: true, error: null, sellQuote: null, signSuccess: null, signError: null };
-    render();
-    try {
-      const amountRaw = Math.floor(amount * 1_000_000); // assume 6 decimals; caller should pass decimals in a future task
-      const result = await sendBg<MultiAdapterQuote>({
-        type: "quote_multi",
-        inputMint: outputMint,
-        outputMint: SOL_MINT,
-        amountLamports: amountRaw,
-      });
-      state = { ...state, loading: false, sellQuote: result, error: null };
-    } catch (err: unknown) {
-      state = { ...state, loading: false, error: err instanceof Error ? err.message : "Quote failed" };
+    const amountRaw = sellAmountRaw();
+    if (amountRaw === null) {
+      state = { ...state, sellQuote: null, error: decimals === null ? "Token details unavailable. Reopen and try again." : "Enter a valid amount" };
+      render();
+      return;
     }
-    render();
+    await requestQuote("sellQuote", outputMint, SOL_MINT, amountRaw);
   }
 
   async function executeSell(): Promise<void> {
-    if (!wallet.connected || !wallet.address) return;
-    state = { ...state, signing: true, signError: null, signSuccess: null };
-    render();
-    try {
-      const amount = parseFloat(state.sellInput || "0");
-      const result = await sendBg<SwapResult>({
-        type: "execute_swap",
-        inputMint: outputMint,
-        outputMint: SOL_MINT,
-        amountLamports: Math.floor(amount * 1_000_000), // assume 6 decimals; caller should pass decimals in a future task
-        walletAddress: wallet.address,
-      });
-      const explorer = result.explorer.startsWith("https://") ? result.explorer : "#";
-      state = { ...state, signing: false, signSuccess: explorer };
-    } catch (err: unknown) {
-      state = { ...state, signing: false, signError: err instanceof Error ? err.message : "Sell failed" };
-    }
-    render();
+    const amountRaw = sellAmountRaw();
+    if (amountRaw !== null) await execute(outputMint, SOL_MINT, amountRaw);
   }
 
   render();
   return el;
+}
+
+async function loadSlippage(): Promise<number> {
+  try {
+    const { slippageBps } = await chrome.storage.local.get("slippageBps");
+    return (SLIPPAGE_OPTIONS_BPS as readonly number[]).includes(slippageBps) ? slippageBps : DEFAULT_SLIPPAGE_BPS;
+  } catch { return DEFAULT_SLIPPAGE_BPS; }
+}
+
+async function saveSlippage(slippageBps: number): Promise<void> {
+  try { await chrome.storage.local.set({ slippageBps }); } catch { /* applies to this swap only */ }
 }
 
 const TRADE_CSS = `
@@ -259,6 +359,13 @@ const TRADE_CSS = `
   .qd-tr-ok a { display:inline-flex; align-items:center; gap:4px; color:${DS.text}; text-decoration:none;
     border-bottom:1px solid ${DS.hairlineStrong}; }
   .qd-tr-ok a:hover { border-color:${DS.text}; }
+  .qd-tr-warn { color:${DS.caution}; }
+  .qd-tr-warn a, .qd-tr-hint a { color:inherit; }
+  .qd-tr-slip { display:flex; align-items:center; gap:4px; color:${DS.textMut}; }
+  .qd-tr-slip span { flex:1; }
+  .qd-tr-slip button { height:24px; padding:0 6px; background:none; color:${DS.textMut};
+    border:1px solid ${DS.hairline}; font-size:11px; cursor:pointer; }
+  .qd-tr-slip button.active { color:${DS.text}; border-color:${DS.textMut}; }
   .qd-tr-swap { width:100%; height:40px; ${brutal(DS.yellow)}; color:#111; font-size:13px; font-weight:700;
     cursor:pointer; font-family:${DS.font};
     transition:transform 120ms ${DS.ease}, box-shadow 120ms ${DS.ease}; }
@@ -266,22 +373,48 @@ const TRADE_CSS = `
   .qd-tr-swap:disabled { opacity:0.5; cursor:not-allowed; }
 </style>`;
 
-function quoteList(q: MultiAdapterQuote | null, loading: boolean, decimals: number, unit: string): string {
+function quoteList(q: MultiAdapterQuote | null, loading: boolean, decimals: number | null, unit: string): string {
   if (q) {
     const head = `<div class="qd-tr-quote qd-tr-head"><span>Route</span><span class="qd-tr-out">${esc(unit)}</span><span class="qd-tr-impact">Impact</span></div>`;
     return head + q.all.map((r, i) => `
       <div class="qd-tr-quote${i === 0 ? " best" : ""}">
-        <span class="qd-tr-route">${esc(r.routeLabel)}</span>
-        <span class="qd-tr-out">${fmtAmount(Number(parseOutputAmount(r.outAmount, decimals)))}</span>
-        <span class="qd-tr-impact" title="Price impact">${r.priceImpactPct.toFixed(2)}%</span>
-      </div>`).join("");
+        <span class="qd-tr-route">${esc(r.routeLabel)}${r.adapter === "jupiter" ? "" : " (compare)"}</span>
+        <span class="qd-tr-out">${decimals === null ? "—" : fmtAmount(Number(parseOutputAmount(r.outAmount, decimals)))}</span>
+        <span class="qd-tr-impact" title="Price impact">${r.adapter === "jupiter" ? `${r.priceImpactPct.toFixed(2)}%` : "—"}</span>
+      </div>`).join("") + (q.best.feeBps
+        ? `<div class="qd-tr-hint">Includes ${q.best.feeBps / 100}% Quickdraw fee</div>` : "");
   }
   return `<div class="qd-tr-hint">${loading ? "Fetching quotes…" : "Enter an amount to see quotes"}</div>`;
 }
 
+function slippageRow(state: TradeState): string {
+  const current = state.slippageBps ?? DEFAULT_SLIPPAGE_BPS;
+  return `<div class="qd-tr-slip" title="The swap fails instead of filling if the price moves more than this">
+    <span>Max slippage</span>${SLIPPAGE_OPTIONS_BPS.map(b =>
+      `<button data-slippage="${b}" class="${b === current ? "active" : ""}" aria-pressed="${b === current}">${b / 100}%</button>`).join("")}
+  </div>`;
+}
+
+function impactWarning(q: MultiAdapterQuote | null): string {
+  const pct = q?.best.priceImpactPct ?? 0;
+  if (pct < IMPACT_WARN_PCT) return "";
+  return `<div class="${pct >= IMPACT_CONFIRM_PCT ? "qd-tr-err" : "qd-tr-warn"}">High price impact: this trade loses about ${pct.toFixed(1)}% to thin liquidity. Try a smaller amount.</div>`;
+}
+
+function actionLabel(verb: string, ticker: string, state: TradeState, q: MultiAdapterQuote | null): string {
+  if (state.signing) return "Confirm in wallet…";
+  if (state.txStatus === "confirming") return "Confirming…";
+  if (state.impactAck && q) return `${verb} anyway (−${q.best.priceImpactPct.toFixed(0)}%)`;
+  return `${verb} ${ticker}`;
+}
+
 function statusLine(state: TradeState, verb: string): string {
   if (state.signSuccess) {
-    return `<div class="qd-tr-ok">${ICON.check} ${verb} sent
+    const [cls, text] =
+      state.txStatus === "confirmed" ? ["qd-tr-ok", `${ICON.check} ${verb} confirmed`]
+      : state.txStatus === "unknown" ? ["qd-tr-warn", "Not confirmed yet. Check Solscan before trying again."]
+      : ["qd-tr-hint", `${verb} sent, waiting for confirmation…`];
+    return `<div class="${cls}">${text}
       <a href="${esc(state.signSuccess)}" target="_blank" rel="noopener">View on Solscan ${ICON.external}</a></div>`;
   }
   if (state.signError) return `<div class="qd-tr-err">${esc(state.signError)}</div>`;
@@ -294,6 +427,7 @@ export function buildTradeHTML(
   wallet: WalletState,
   heldBalance: number = 0,
   solBalance: number | null = null,
+  decimals: number | null = null,
 ): string {
   const showSell = heldBalance > 0;
 
@@ -308,7 +442,7 @@ export function buildTradeHTML(
   // Sell panel
   if (state.activeTab === "sell" && showSell) {
     const sellLabel = !wallet.connected ? "Connect wallet to sell"
-      : state.signing ? "Confirm in wallet…" : `Sell ${ticker}`;
+      : actionLabel("Sell", ticker, state, state.sellQuote);
 
     return `${TRADE_CSS}
 <div class="qd-tr">
@@ -323,18 +457,18 @@ ${tabBar}
   </div>
 </div>
 <div class="qd-tr-quotes">${quoteList(state.sellQuote, state.loading, 9, "SOL")}</div>
+${slippageRow(state)}
+${impactWarning(state.sellQuote)}
 ${errorLine}
 ${statusLine(state, "Sell")}
-<button id="qd-sell-btn" class="qd-tr-swap" ${state.signing ? "disabled" : ""}>${esc(sellLabel)}</button>
+<button id="qd-sell-btn" class="qd-tr-swap" ${state.signing || state.txStatus === "confirming" ? "disabled" : ""}>${esc(sellLabel)}</button>
 </div>`;
   }
 
   // Buy panel
   const swapLabel = !wallet.connected
     ? "Connect wallet to buy"
-    : state.signing
-    ? "Confirm in wallet…"
-    : `Buy ${ticker}`;
+    : actionLabel("Buy", ticker, state, state.multiQuote);
 
   return `${TRADE_CSS}
 <div class="qd-tr">
@@ -348,9 +482,11 @@ ${tabBar}
     ${solBalance !== null ? `<button id="qd-trade-max" class="qd-tr-max" title="Balance minus ${SOL_FEE_RESERVE} SOL for fees">Max</button>` : ""}
   </div>
 </div>
-<div class="qd-tr-quotes">${quoteList(state.multiQuote, state.loading, 6, ticker)}</div>
+<div class="qd-tr-quotes">${quoteList(state.multiQuote, state.loading, decimals, ticker)}</div>
+${slippageRow(state)}
+${impactWarning(state.multiQuote)}
 ${errorLine}
 ${statusLine(state, "Swap")}
-<button id="qd-trade-swap" class="qd-tr-swap" ${state.signing ? "disabled" : ""}>${esc(swapLabel)}</button>
+<button id="qd-trade-swap" class="qd-tr-swap" ${state.signing || state.txStatus === "confirming" ? "disabled" : ""}>${esc(swapLabel)}</button>
 </div>`;
 }

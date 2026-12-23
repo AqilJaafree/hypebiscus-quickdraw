@@ -1,25 +1,26 @@
-import { DS, brutal } from "../styles";
-import type { DeepPortRequest, DeepPortMessage } from "../types";
+import { DS } from "../styles";
+import type { DeepPortRequest, DeepPortMessage, TokenData } from "../types";
 
-export function formatDeepRequest(
-  mint: string,
-  ticker: string,
-  price: number,
-  safetyScore: number,
-  volume24h: number,
-): string {
-  return JSON.stringify({ mint, ticker, price, safetyScore, volume24h } satisfies DeepPortRequest);
+export function buildDeepRequest(t: TokenData): DeepPortRequest {
+  return {
+    mint: t.address,
+    ticker: t.price?.symbol || t.address.slice(0, 6),
+    price: t.price?.usd ?? null,
+    change24h: t.price?.change24h ?? null,
+    safetyScore: t.safety.score,
+    safetyLabel: t.safety.label,
+    safetySummary: t.safety.summary,
+    volume24h: t.market.volume24h,
+    liquidity: t.market.liquidity,
+    marketCap: t.market.marketCap,
+    holderCount: t.market.holderCount,
+    topHoldersPct: t.market.topHoldersPct,
+  };
 }
 
-export function buildDeepPanel(
-  mint: string,
-  ticker: string,
-  price: number,
-  safetyScore: number,
-  volume24h: number,
-): HTMLElement {
+export function buildDeepPanel(token: TokenData): HTMLElement {
   const el = document.createElement("div");
-  el.style.cssText = `padding:10px 12px;font-family:${DS.font};`;
+  el.style.cssText = `padding:12px 16px;border-top:1px solid ${DS.hairline};font-family:${DS.font};`;
   el.innerHTML = buildDeepHTML("", true);
 
   let port: ReturnType<typeof chrome.runtime.connect> | null = null;
@@ -33,10 +34,10 @@ export function buildDeepPanel(
 
     if (textEl) {
       textEl.textContent = text || (analyzing ? "Analyzing…" : "");
-      textEl.style.color = isError ? DS.danger : "#cccccc";
+      textEl.style.color = isError ? DS.danger : DS.textSec;
     }
     if (dotEl) dotEl.style.display = analyzing ? "inline" : "none";
-    if (statusEl) statusEl.textContent = analyzing ? "Analyzing…" : "";
+    if (statusEl) statusEl.textContent = analyzing && text ? "Analyzing…" : "";
     if (btnEl) btnEl.style.display = analyzing ? "none" : "inline-block";
   }
 
@@ -51,20 +52,24 @@ export function buildDeepPanel(
 
     port = chrome.runtime.connect({ name: "deep-analysis" });
 
-    const req: DeepPortRequest = { mint, ticker, price, safetyScore, volume24h };
-    port.postMessage(req);
+    const current = port;
+    port.postMessage(buildDeepRequest(token));
 
     let accText = "";
 
     port.onMessage.addListener((msg: DeepPortMessage) => {
       if (generation !== runGeneration) return; // stale run — a re-analyze was triggered
+      if (!el.isConnected) { current.disconnect(); return; } // popup closed: stop paying for the stream
       if (msg.type === "chunk") {
         accText += msg.text;
         setContent(accText, true);
       } else if (msg.type === "done") {
-        setContent(accText, false);
+        if (accText) setContent(accText, false);
+        else setContent("Analysis unavailable", false, true);
+        current.disconnect();
       } else if (msg.type === "error") {
         setContent(msg.message, false, true);
+        current.disconnect();
       }
     });
 
@@ -88,21 +93,21 @@ export function buildDeepPanel(
 function buildDeepHTML(initialText: string, analyzing: boolean): string {
   return `
 <style>
-  .qd-deep-label { font-size:10px; color:${DS.textMut}; margin-bottom:6px; letter-spacing:0.06em; }
-  .qd-deep-box { background:#111; border:1px solid #2a2a2a; padding:8px 10px; min-height:72px;
-    font-size:9px; line-height:1.6; color:#cccccc; margin-bottom:8px; font-family:${DS.font}; white-space:pre-wrap; }
-  .qd-deep-footer { display:flex; align-items:center; gap:8px; }
-  .qd-deep-dot { color:${DS.yellow}; font-size:14px; line-height:1; }
-  .qd-deep-analyzing { font-size:9px; color:${DS.textMut}; }
-  .qd-deep-reanalyze { ${brutal("#222")}; color:${DS.textMut}; padding:4px 10px;
-    font-size:10px; font-family:${DS.font}; cursor:pointer; border:1px solid #333; }
-  .qd-deep-reanalyze:hover { color:#fff; }
+  .qd-deep-label { color:${DS.textMut}; margin-bottom:4px; }
+  .qd-deep-box { line-height:18px; max-height:144px; overflow-y:auto; scrollbar-width:thin;
+    color:${DS.textSec}; white-space:pre-wrap; }
+  .qd-deep-footer { display:flex; align-items:center; gap:8px; margin-top:8px; }
+  .qd-deep-dot { color:${DS.yellow}; }
+  .qd-deep-analyzing { color:${DS.textMut}; }
+  .qd-deep-reanalyze { background:none; border:none; padding:0; color:${DS.textMut};
+    text-decoration:underline; cursor:pointer; }
+  .qd-deep-reanalyze:hover { color:${DS.text}; }
 </style>
-<div class="qd-deep-label">DEEP ANALYSIS</div>
+<div class="qd-deep-label">Deep analysis</div>
 <div class="qd-deep-box" id="qd-deep-text">${initialText || (analyzing ? "Analyzing…" : "")}</div>
 <div class="qd-deep-footer">
   <span class="qd-deep-dot" id="qd-deep-dot" style="display:${analyzing ? "inline" : "none"}">●</span>
-  <span class="qd-deep-analyzing" id="qd-deep-status">${analyzing ? "Analyzing…" : ""}</span>
-  <button class="qd-deep-reanalyze" id="qd-deep-reanalyze" style="display:${analyzing ? "none" : "inline-block"}">RE-ANALYZE</button>
+  <span class="qd-deep-analyzing" id="qd-deep-status"></span>
+  <button class="qd-deep-reanalyze" id="qd-deep-reanalyze" style="display:${analyzing ? "none" : "inline-block"}">Analyze again</button>
 </div>`;
 }

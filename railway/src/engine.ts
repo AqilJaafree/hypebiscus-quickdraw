@@ -5,6 +5,8 @@ import type { AlertRow, Condition, Database, PushSubscriptionJSON } from "./db.j
 
 export const JUPITER_PRICE = "https://lite-api.jup.ag/price/v3";
 const PRICE_CHUNK = 50;
+/** About 5 minutes at the default 15 s interval; then the alert is marked fired anyway. */
+export const MAX_PUSH_ATTEMPTS = 20;
 // Any number; only needs to be the same in every replica.
 const ENGINE_LOCK_ID = 7_301_993;
 
@@ -61,18 +63,18 @@ export async function fetchPrices(mints: string[], fetchFn: typeof fetch = fetch
   return out;
 }
 
-export interface TickResult { skipped?: "locked"; checked: number; fired: number; rearmed: number; pushed: number; gone: number }
+export interface TickResult { skipped?: "locked"; checked: number; fired: number; retrying: number; rearmed: number; pushed: number; gone: number }
 
 export async function tick(db: Database, sendPush: SendPush, fetchFn: typeof fetch = fetch): Promise<TickResult> {
   return db.tx(async (q) => {
     const { rows: lock } = await q.query<{ ok: boolean }>(`SELECT pg_try_advisory_xact_lock($1) AS ok`, [ENGINE_LOCK_ID]);
-    if (!lock[0]?.ok) return { skipped: "locked", checked: 0, fired: 0, rearmed: 0, pushed: 0, gone: 0 };
+    if (!lock[0]?.ok) return { skipped: "locked", checked: 0, fired: 0, retrying: 0, rearmed: 0, pushed: 0, gone: 0 };
 
-    const { rows: alerts } = await q.query<AlertRow & { push_sub: PushSubscriptionJSON | string | null }>(
+    const { rows: alerts } = await q.query<AlertRow & { push_attempts: number; push_sub: PushSubscriptionJSON | string | null }>(
       `SELECT a.id, a.install_key, a.mint, a.ticker, a.condition, a.price, a.triggered,
-              a.last_price, a.fired_at, a.created_at, i.push_sub
+              a.last_price, a.fired_at, a.created_at, a.push_attempts, i.push_sub
          FROM alerts a JOIN installs i USING (install_key)`);
-    const result: TickResult = { checked: 0, fired: 0, rearmed: 0, pushed: 0, gone: 0 };
+    const result: TickResult = { checked: 0, fired: 0, retrying: 0, rearmed: 0, pushed: 0, gone: 0 };
     if (!alerts.length) return result;
 
     const prices = await fetchPrices([...new Set(alerts.map(a => a.mint))], fetchFn);
@@ -83,19 +85,25 @@ export async function tick(db: Database, sendPush: SendPush, fetchFn: typeof fet
       if (now === undefined) continue;
       result.checked++;
       if (shouldFire(a, now)) {
-        await q.query(`UPDATE alerts SET triggered = true, fired_at = now(), last_price = $2 WHERE id = $1`, [a.id, now]);
-        result.fired++;
         const sub = typeof a.push_sub === "string" ? JSON.parse(a.push_sub) as PushSubscriptionJSON : a.push_sub;
         if (sub && !goneInstalls.has(a.install_key)) {
           const r = await sendPush(sub, alertMessage(a, now));
           if (r === "sent") result.pushed++;
           if (r === "gone") goneInstalls.add(a.install_key);
+          if (r === "failed" && a.push_attempts + 1 < MAX_PUSH_ATTEMPTS) {
+            // Leave it armed: the next tick sends it again if the price still qualifies.
+            await q.query(`UPDATE alerts SET push_attempts = push_attempts + 1, last_price = $2 WHERE id = $1`, [a.id, now]);
+            result.retrying++;
+            continue;
+          }
         }
+        await q.query(`UPDATE alerts SET triggered = true, fired_at = now(), last_price = $2, push_attempts = 0 WHERE id = $1`, [a.id, now]);
+        result.fired++;
       } else if (shouldRearm(a, now)) {
         await q.query(`UPDATE alerts SET triggered = false, last_price = $2 WHERE id = $1`, [a.id, now]);
         result.rearmed++;
       } else {
-        await q.query(`UPDATE alerts SET last_price = $2 WHERE id = $1`, [a.id, now]);
+        await q.query(`UPDATE alerts SET last_price = $2, push_attempts = 0 WHERE id = $1`, [a.id, now]);
       }
     }
 
@@ -116,7 +124,7 @@ export function startEngine(db: Database, sendPush: SendPush, intervalMs: number
     running = true;
     try {
       const r = await tick(db, sendPush);
-      if (r.fired || r.rearmed || r.gone) log.info(`engine: ${JSON.stringify(r)}`);
+      if (r.fired || r.retrying || r.rearmed || r.gone) log.info(`engine: ${JSON.stringify(r)}`);
     } catch (e) {
       log.error("engine tick failed:", e instanceof Error ? e.message : e);
     } finally {

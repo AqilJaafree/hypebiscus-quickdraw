@@ -3,12 +3,12 @@ import {
   makeApi, listAlerts, createAlert, deleteAlert, listWatch, addWatch, removeWatch,
   migrateLocalData, ensurePushSubscription, parsePushPayload,
 } from "./alerts-api";
-import { rankQuotes } from "./multi-quote-utils";
+import { fromJupiterQuote, rankQuotes, type JupiterQuoteRaw } from "./multi-quote-utils";
 import type {
-  BgRequest, BgResponse, SafetyScore, TokenData, TokenPrice,
+  BgRequest, BgResponse, SafetyScore, TokenData, TokenMarket, TokenPrice,
   WalletState, PriceAlert, WatchItem, WatchItemWithPrice, SkillSettings,
   DeepPortRequest, DeepPortMessage, AdapterQuote, MultiAdapterQuote,
-  PortfolioItem, SwapResult, PendingSwap,
+  PortfolioItem, SwapResult, PendingSwap, TxStatus,
 } from "./types";
 import { DEFAULT_SKILL_SETTINGS } from "./types";
 import type { TweetContext } from "./tweet-context";
@@ -30,6 +30,7 @@ interface CacheEntry<T> { data: T; expiresAt: number; }
 
 const safetyCache = new Map<string, CacheEntry<SafetyScore>>();
 const priceCache  = new Map<string, CacheEntry<TokenPrice | null>>();
+const marketCache = new Map<string, TokenMarket>(); // refreshed with safety/price
 const dedupMap    = new Map<string, number>();
 
 const signalsCache = new Map<string, CacheEntry<JevSignals>>();
@@ -62,7 +63,12 @@ async function getTokenData(address: string): Promise<TokenData> {
   if (!safetyFresh || !priceFresh) {
     const token = await fetchToken(address);
     if (!token) throw new Error("Token not found on Jupiter");
-    if (!safetyFresh) safetyCache.set(address, { data: token.safety, expiresAt: Date.now() + SAFETY_TTL_MS });
+    // Without RugCheck the score is incomplete: keep it only briefly.
+    if (!safetyFresh) safetyCache.set(address, {
+      data: token.safety,
+      expiresAt: Date.now() + (token.rugcheckOk ? SAFETY_TTL_MS : PRICE_TTL_MS),
+    });
+    marketCache.set(address, token.market);
     if (!priceFresh)  priceCache.set(address,  { data: token.price,  expiresAt: Date.now() + PRICE_TTL_MS  });
   }
 
@@ -70,6 +76,7 @@ async function getTokenData(address: string): Promise<TokenData> {
     address,
     safety: safetyCache.get(address)!.data,
     price:  priceCache.get(address)!.data ?? null,
+    market: marketCache.get(address)!,
   };
 }
 
@@ -78,12 +85,13 @@ async function fetchQuoteFromWorker(
   inputMint: string,
   outputMint: string,
   amountLamports: number,
+  slippageBps: number,
 ): Promise<unknown> {
   const params = new URLSearchParams({
     inputMint,
     outputMint,
     amount: String(amountLamports),
-    slippageBps: "50",
+    slippageBps: String(slippageBps),
   });
   const resp = await fetch(`${WORKER_URL}/defi/jupiter/quote?${params}`, {
     headers: {
@@ -99,13 +107,14 @@ async function fetchRaydiumQuote(
   inputMint: string,
   outputMint: string,
   amountLamports: number,
+  slippageBps: number,
 ): Promise<AdapterQuote | null> {
   try {
     const params = new URLSearchParams({
       inputMint,
       outputMint,
       amount: String(amountLamports),
-      slippageBps: "50",
+      slippageBps: String(slippageBps),
       txVersion: "V0",
     });
     const resp = await fetch(
@@ -324,6 +333,7 @@ async function buildSwapTx(
   outputMint: string,
   amountLamports: number,
   walletAddress: string,
+  slippageBps: number,
 ): Promise<string> {
   const resp = await fetch(`${WORKER_URL}/defi/jupiter/swap`, {
     method: "POST",
@@ -336,7 +346,7 @@ async function buildSwapTx(
       inputMint,
       outputMint,
       amount: amountLamports,
-      slippageBps: 50,
+      slippageBps,
       userPublicKey: walletAddress,
     }),
   });
@@ -389,7 +399,7 @@ async function handleMessage(
       }
       if (msg.type === "sign_build") {
         const p = await readPendingSwap();
-        respond({ ok: true, data: await buildSwapTx(p.inputMint, p.outputMint, p.amountLamports, p.walletAddress) });
+        respond({ ok: true, data: await buildSwapTx(p.inputMint, p.outputMint, p.amountLamports, p.walletAddress, p.slippageBps) });
         return;
       }
       // sign_result: build the explorer link here rather than trusting the page.
@@ -554,6 +564,14 @@ async function handleMessage(
       return;
     }
 
+    if (msg.type === "open_settings") {
+      // openPopup needs Chrome 127+ and a focused window; a tab always works.
+      try { await chrome.action.openPopup(); }
+      catch { await chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") }); }
+      respond({ ok: true, data: null });
+      return;
+    }
+
     if (msg.type === "connect_wallet_reown") {
       // Open the hosted connect page (https://) so injected wallets like Phantom are visible.
       // The page posts wallet state back via window.postMessage; content.ts relays it to background.
@@ -584,7 +602,7 @@ async function handleMessage(
         target: { tabId: tab.id },
         world: "MAIN",
         func: async (): Promise<{ ok: boolean; address?: string; error?: string }> => {
-          const w = window as Record<string, unknown>;
+          const w = window as unknown as Record<string, unknown>;
           type Provider = {
             isPhantom?: boolean; isSolflare?: boolean;
             publicKey?: { toString(): string };
@@ -628,36 +646,25 @@ async function handleMessage(
 
     if (msg.type === "quote_multi") {
       const [jupiterResult, raydiumResult] = await Promise.allSettled([
-        fetchQuoteFromWorker(msg.inputMint, msg.outputMint, msg.amountLamports),
-        fetchRaydiumQuote(msg.inputMint, msg.outputMint, msg.amountLamports),
+        fetchQuoteFromWorker(msg.inputMint, msg.outputMint, msg.amountLamports, msg.slippageBps),
+        fetchRaydiumQuote(msg.inputMint, msg.outputMint, msg.amountLamports, msg.slippageBps),
       ]);
 
       const quotes: AdapterQuote[] = [];
 
       if (jupiterResult.status === "fulfilled") {
-        const jup = jupiterResult.value as {
-          outAmount: string;
-          priceImpactPct: number;
-          routePlan?: Array<{ swapInfo: { label: string } }>;
-        };
-        quotes.push({
-          adapter: "jupiter",
-          outAmount: jup.outAmount ?? "0",
-          priceImpactPct: Number(jup.priceImpactPct ?? 0),
-          routeLabel: jup.routePlan?.[0]?.swapInfo?.label ?? "Jupiter",
-        });
+        quotes.push(fromJupiterQuote(jupiterResult.value as JupiterQuoteRaw));
       }
 
       if (raydiumResult.status === "fulfilled" && raydiumResult.value) {
         quotes.push(raydiumResult.value);
       }
 
-      if (!quotes.length) {
+      const ranked = rankQuotes(quotes);
+      if (!ranked.length) {
         respond({ ok: false, error: "No quotes available" });
         return;
       }
-
-      const ranked = rankQuotes(quotes);
       const result: MultiAdapterQuote = { best: ranked[0], all: ranked };
       respond({ ok: true, data: result });
       return;
@@ -709,6 +716,20 @@ async function handleMessage(
       return;
     }
 
+    if (msg.type === "swap_status") {
+      const resp = await fetch(`${WORKER_URL}/defi/tx-status?signature=${encodeURIComponent(msg.signature)}`, {
+        headers: { "X-Quickdraw-Client": "extension", "Authorization": `Bearer ${EXTENSION_SECRET}` },
+      });
+      if (!resp.ok) throw new Error("Status unavailable");
+      const status = await resp.json() as TxStatus;
+      if (status.status === "confirmed" && walletState.address) {
+        // Balances changed: don't serve the cached ones.
+        chrome.storage.session.remove(`portfolio_${walletState.address}`).catch(() => {});
+      }
+      respond({ ok: true, data: status });
+      return;
+    }
+
     if (msg.type === "execute_swap") {
       await walletReady;
       if (!walletState.connected || !walletState.address) {
@@ -730,6 +751,7 @@ async function handleMessage(
           outputMint: msg.outputMint,
           amountLamports: msg.amountLamports,
           walletAddress: msg.walletAddress,
+          slippageBps: msg.slippageBps,
           expiresAt: Date.now() + SIGN_TIMEOUT_MS,
         };
         await chrome.storage.session.remove("swapResult");
@@ -771,7 +793,7 @@ async function handleMessage(
       // Injected wallet (Phantom/Solflare): build now and sign in the user's tab.
       let txBase64: string;
       try {
-        txBase64 = await buildSwapTx(msg.inputMint, msg.outputMint, msg.amountLamports, msg.walletAddress);
+        txBase64 = await buildSwapTx(msg.inputMint, msg.outputMint, msg.amountLamports, msg.walletAddress, msg.slippageBps);
       } catch (e) {
         respond({ ok: false, error: e instanceof Error ? e.message : "Swap build failed" });
         return;
@@ -796,11 +818,11 @@ async function handleMessage(
       const signerResults = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
         world: "MAIN",
-        func: (txBase64: string): Promise<SignResult> => {
-          type SignFn = (txBase64: string) => Promise<SignResult>;
-          return ((window as Record<string, unknown>).__QD_SIGN__ as SignFn)(txBase64);
+        func: (txBase64: string, address: string): Promise<SignResult> => {
+          type SignFn = (txBase64: string, address: string) => Promise<SignResult>;
+          return ((window as unknown as Record<string, unknown>).__QD_SIGN__ as SignFn)(txBase64, address);
         },
-        args: [txBase64],
+        args: [txBase64, msg.walletAddress],
       });
 
       const signerResult = signerResults[0]?.result as SignResult | undefined;

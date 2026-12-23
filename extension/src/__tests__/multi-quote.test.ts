@@ -1,9 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { rankQuotes } from "../multi-quote-utils";
+import { fromJupiterQuote, rankQuotes } from "../multi-quote-utils";
 import type { AdapterQuote } from "../types";
 
-describe("rankQuotes: higher outAmount sorts first", () => {
-  it("raydium wins when it has higher outAmount", () => {
+describe("rankQuotes: the executable quote is always first", () => {
+  it("jupiter stays first even when raydium quotes more, because swaps execute through Jupiter", () => {
     const jupiter: AdapterQuote = {
       adapter: "jupiter",
       outAmount: "1000000",
@@ -17,8 +17,7 @@ describe("rankQuotes: higher outAmount sorts first", () => {
       routeLabel: "Raydium",
     };
     const ranked = rankQuotes([jupiter, raydium]);
-    expect(ranked[0].adapter).toBe("raydium");
-    expect(ranked[0].outAmount).toBe("1050000");
+    expect(ranked.map(q => q.adapter)).toEqual(["jupiter", "raydium"]);
   });
 });
 
@@ -39,12 +38,20 @@ describe("rankQuotes: single quote returns single-element array", () => {
   });
 });
 
-describe("rankQuotes: empty outAmount treated as zero (sorts last)", () => {
-  it("quote with empty outAmount sorts after a quote with a real amount", () => {
-    const bad: AdapterQuote = { adapter: "jupiter", outAmount: "", priceImpactPct: 0, routeLabel: "Jupiter" };
-    const good: AdapterQuote = { adapter: "raydium", outAmount: "1000", priceImpactPct: 0, routeLabel: "Raydium" };
-    const ranked = rankQuotes([bad, good]);
-    expect(ranked[0].adapter).toBe("raydium");
-    expect(ranked[1].adapter).toBe("jupiter");
+describe("rankQuotes: nothing executable", () => {
+  it("returns no quotes when Jupiter is missing or empty", () => {
+    const ray: AdapterQuote = { adapter: "raydium", outAmount: "1000", priceImpactPct: 0, routeLabel: "Raydium" };
+    const empty: AdapterQuote = { adapter: "jupiter", outAmount: "0", priceImpactPct: 0, routeLabel: "Jupiter" };
+    expect(rankQuotes([ray])).toEqual([]);
+    expect(rankQuotes([empty, ray])).toEqual([]);
   });
+});
+
+describe("fromJupiterQuote", () => {
+  it("converts the impact fraction to percent and keeps the fee", () => {
+    const q = fromJupiterQuote({ outAmount: "10", priceImpactPct: "0.8996", platformFee: { feeBps: 50 } });
+    expect(q.priceImpactPct).toBeCloseTo(89.96);
+    expect(q).toMatchObject({ outAmount: "10", feeBps: 50, routeLabel: "Jupiter" });
+  });
+  it("defaults to no fee", () => expect(fromJupiterQuote({ outAmount: "10", platformFee: null }).feeBps).toBe(0));
 });

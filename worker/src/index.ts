@@ -15,13 +15,14 @@
  *   GET  /market/pulse               → SOL price + Fear & Greed (cached 5min)
  *   GET  /transcribe-token           → AssemblyAI temporary JWT
  *   GET  /defi/jupiter-strict        → Jupiter strict token list lookup
- *   GET  /defi/jupiter/quote         → Jupiter swap/v1 /quote proxy
+ *   GET  /defi/jupiter/quote         → Jupiter swap/v1 /quote proxy (adds the 0.5% fee, see fees.ts)
  *   POST /defi/jupiter/swap          → Jupiter swap/v1 /swap (builds the quote when given mints)
  *   GET  /defi/jupiter/price         → Jupiter price/v3, returned in the v2 `{ data }` shape
  *   GET  /defi/safety/rugcheck       → RugCheck report proxy
  *   GET  /defi/token                 → Alchemy DAS token metadata (alias /defi/helius/token)
  *   *    /alerts, /watchlist, /push, /import → signed proxy to the Railway service (extension auth + X-QD-Install)
  *   GET  /defi/portfolio             → Alchemy RPC balances + Jupiter prices (alias /defi/helius/portfolio)
+ *   GET  /defi/tx-status             → whether a sent swap landed (Alchemy RPC)
  *   POST /ai/signals                 → Jev Router (OpenRouter) context signals for a detected address
  */
 
@@ -29,6 +30,9 @@ import { getPortfolio, alchemySolanaUrl, RpcError } from "./portfolio";
 import { isRailwayPath, proxyToRailway } from "./railway";
 import { fetchSignals, parseSignalsRequest } from "./jev";
 import { buildNarrationBody, parseNarrationRequest } from "./narration";
+import { buildDeepBody, parseDeepRequest } from "./deep";
+import { getTxStatus, isSignature } from "./tx-status";
+import { PLATFORM_FEE_BPS, pickFeeAccount } from "./fees";
 
 export interface Env {
   ANTHROPIC_API_KEY: string;
@@ -40,6 +44,7 @@ export interface Env {
   OPENROUTER_API_KEY?: string;
   RAILWAY_URL?: string;              // public URL of the Railway alerts service
   RAILWAY_INTERNAL_SECRET?: string;  // signs Worker → Railway requests
+  REFERRAL_JUP?: string;             // Jupiter referral account; swap fees go to its token accounts
   RATE_LIMIT_KV: KVNamespace;   // market-pulse cache only
   RATE_LIMITER: RateLimit;      // Workers Rate Limiting binding (wrangler.toml [[ratelimits]])
 }
@@ -237,8 +242,19 @@ async function handleJupiterStrictCheck(url: URL): Promise<Response> {
   return json({ listed });
 }
 
-async function handleJupiterQuote(url: URL): Promise<Response> {
-  const params = url.searchParams.toString();
+function feeAccountFor(env: Env, inputMint: unknown, outputMint: unknown): Promise<string | null> {
+  if (typeof inputMint !== "string" || typeof outputMint !== "string") return Promise.resolve(null);
+  return pickFeeAccount(env.REFERRAL_JUP, inputMint, outputMint, alchemySolanaUrl(env.ALCHEMY_API_KEY));
+}
+
+// The fee is set here, never by the client: a quote carries platformFeeBps
+// only when /swap can supply a matching feeAccount for the same pair.
+async function handleJupiterQuote(url: URL, env: Env): Promise<Response> {
+  const params = new URLSearchParams(url.searchParams);
+  params.delete("platformFeeBps");
+  if (await feeAccountFor(env, params.get("inputMint"), params.get("outputMint"))) {
+    params.set("platformFeeBps", String(PLATFORM_FEE_BPS));
+  }
   const upstream = await fetch(`${JUPITER_SWAP_API}/quote?${params}`);
   const data = await upstream.json();
   return json(data, upstream.status);
@@ -276,11 +292,20 @@ function parseSwapFromMints(body: Record<string, unknown>): SwapFromMints | stri
 //  - { quoteResponse, userPublicKey, ... }   → passed through to Jupiter as-is
 //  - { inputMint, outputMint, amount, slippageBps, userPublicKey }
 //      (extension) → quote + swap here, returns { txBase64, lastValidBlockHeight }
-async function handleJupiterSwap(req: Request): Promise<Response> {
+async function handleJupiterSwap(req: Request, env: Env): Promise<Response> {
   const body = await req.json<Record<string, unknown>>().catch(() => null);
   if (!body) return err("Invalid JSON body");
 
   if (body.quoteResponse) {
+    // A quote from our /quote may carry a platform fee; Jupiter then needs the
+    // matching feeAccount, which only the worker supplies.
+    delete body.feeAccount;
+    const q = body.quoteResponse as { inputMint?: unknown; outputMint?: unknown; platformFee?: { feeBps?: unknown } | null };
+    if (Number(q.platformFee?.feeBps ?? 0) > 0) {
+      const feeAccount = await feeAccountFor(env, q.inputMint, q.outputMint);
+      if (!feeAccount) return err("Fee account unavailable for this pair; request a new quote", 409);
+      body.feeAccount = feeAccount;
+    }
     const upstream = await fetch(`${JUPITER_SWAP_API}/swap`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -298,6 +323,8 @@ async function handleJupiterSwap(req: Request): Promise<Response> {
     amount: String(parsed.amount),
     slippageBps: String(parsed.slippageBps),
   });
+  const feeAccount = await feeAccountFor(env, parsed.inputMint, parsed.outputMint);
+  if (feeAccount) params.set("platformFeeBps", String(PLATFORM_FEE_BPS));
   const quoteResp = await fetch(`${JUPITER_SWAP_API}/quote?${params}`);
   const quote = await quoteResp.json<Record<string, unknown>>();
   if (!quoteResp.ok || quote.error) {
@@ -311,6 +338,7 @@ async function handleJupiterSwap(req: Request): Promise<Response> {
       quoteResponse: quote,
       userPublicKey: parsed.userPublicKey,
       dynamicComputeUnitLimit: true,
+      ...(feeAccount ? { feeAccount } : {}),
     }),
   });
   const swap = await swapResp.json<{ swapTransaction?: string; lastValidBlockHeight?: number; error?: string }>();
@@ -390,6 +418,16 @@ async function handlePortfolio(url: URL, env: Env): Promise<Response> {
   }
 }
 
+async function handleTxStatus(url: URL, env: Env): Promise<Response> {
+  const signature = url.searchParams.get("signature");
+  if (!isSignature(signature)) return err("valid signature param required");
+  try {
+    return json(await getTxStatus(signature, alchemySolanaUrl(env.ALCHEMY_API_KEY)));
+  } catch {
+    return err("Status unavailable", 502);
+  }
+}
+
 async function handleAiSignals(req: Request, env: Env): Promise<Response> {
   if (!env.OPENROUTER_API_KEY) return err("Signals unavailable", 503);
   const parsed = parseSignalsRequest(await req.json<Record<string, unknown>>());
@@ -402,28 +440,10 @@ async function handleAiSignals(req: Request, env: Env): Promise<Response> {
 }
 
 async function handleAiDeepExtension(req: Request, env: Env): Promise<Response> {
-  const body = await req.json<Record<string, unknown>>();
-
-  const mint = typeof body.mint === "string" ? body.mint.trim() : "";
-  const ticker = typeof body.ticker === "string" ? body.ticker.trim() : "";
-  if (!mint || !ticker) {
-    return err("Missing required fields: mint, ticker", 400);
-  }
-
-  const price = typeof body.price === "number" && isFinite(body.price) ? body.price : 0;
-  const safetyScore = typeof body.safetyScore === "number" && isFinite(body.safetyScore)
-    ? Math.max(0, Math.min(100, body.safetyScore)) : 0;
-  const volume24h = typeof body.volume24h === "number" && isFinite(body.volume24h) ? body.volume24h : 0;
-
-  const systemPrompt =
-    "You are a DeFi analyst for Solana traders. Write 3-4 sentences analyzing the token's risk, momentum, and key on-chain signals. Be direct and data-driven. No disclaimers.";
-
-  const userContent = [
-    `Token: ${ticker} (${mint})`,
-    `Safety score: ${safetyScore}/100`,
-    `Price: $${price}`,
-    `24h volume: $${volume24h.toLocaleString()}`,
-  ].join("\n");
+  const body = await req.json<Record<string, unknown>>().catch(() => null);
+  if (!body) return err("Invalid JSON body");
+  const parsed = parseDeepRequest(body);
+  if (typeof parsed === "string") return err(parsed);
 
   const upstream = await fetch(`${ANTHROPIC_BASE}/messages`, {
     method: "POST",
@@ -432,19 +452,9 @@ async function handleAiDeepExtension(req: Request, env: Env): Promise<Response> 
       "x-api-key": env.ANTHROPIC_API_KEY,
       "anthropic-version": "2023-06-01",
     },
-    body: JSON.stringify({
-      model: "claude-sonnet-4-6",
-      max_tokens: 300,
-      system: systemPrompt,
-      messages: [{ role: "user", content: userContent }],
-      stream: true,
-    }),
+    body: JSON.stringify(buildDeepBody(parsed)),
   });
-
-  if (!upstream.ok) {
-    const errorText = await upstream.text();
-    return err(`Anthropic error ${upstream.status}: ${errorText}`, upstream.status);
-  }
+  if (!upstream.ok) return err(`Anthropic error ${upstream.status}`, 502);
 
   return new Response(upstream.body, {
     status: upstream.status,
@@ -458,6 +468,12 @@ async function handleAiDeepExtension(req: Request, env: Env): Promise<Response> 
 }
 
 // ─────────────────────────── Reown auth page ─────────────────────────────────
+
+// The desktop app's local callback server; nothing else may receive the address.
+const LOCAL_CALLBACK = /^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}$/;
+
+/** A JS string literal that also can't close the surrounding <script>. */
+const jsString = (s: string): string => JSON.stringify(s ?? "").replace(/</g, "\\u003c");
 
 function authPage(callbackUrl: string, projectId: string): string {
   return `<!DOCTYPE html>
@@ -501,8 +517,8 @@ function authPage(callbackUrl: string, projectId: string): string {
 </div>
 
 <script>
-  const CALLBACK = '${callbackUrl}';
-  const PROJECT_ID = '${projectId}';
+  const CALLBACK = ${jsString(callbackUrl)};
+  const PROJECT_ID = ${jsString(projectId)};
 
   function setStatus(msg) { document.getElementById('status').textContent = msg; }
   function setErr(msg)    { document.getElementById('err').textContent = msg; }
@@ -568,8 +584,12 @@ export default {
     // Reown email login page — no HMAC needed, opened in user's browser
     if (url.pathname === "/auth") {
       const callback = url.searchParams.get("callback") ?? "";
+      if (callback && !LOCAL_CALLBACK.test(callback)) return err("Invalid callback", 400);
       return new Response(authPage(callback, env.REOWN_PROJECT_ID), {
-        headers: { "Content-Type": "text/html; charset=utf-8" },
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+        },
       });
     }
 
@@ -596,7 +616,7 @@ export default {
         return handleAiSignals(req, env);
       }
       if (url.pathname === "/defi/jupiter/quote") {
-        return handleJupiterQuote(url);
+        return handleJupiterQuote(url, env);
       }
       if (url.pathname === "/defi/jupiter/price") {
         return handleJupiterPrice(url);
@@ -605,8 +625,11 @@ export default {
       if (url.pathname === "/defi/portfolio" || url.pathname === "/defi/helius/portfolio") {
         return handlePortfolio(url, env);
       }
+      if (url.pathname === "/defi/tx-status") {
+        return handleTxStatus(url, env);
+      }
       if (url.pathname === "/defi/jupiter/swap" && req.method === "POST") {
-        return handleJupiterSwap(req);
+        return handleJupiterSwap(req, env);
       }
       if (isRailwayPath(url.pathname)) {
         return proxyToRailway(req, url, env);
@@ -634,8 +657,8 @@ export default {
     if (path === "/market/pulse"              ) return handleMarketPulse(env);
     if (path === "/transcribe-token"          ) return handleTranscribeToken(env);
     if (path === "/defi/jupiter-strict"       ) return handleJupiterStrictCheck(url);
-    if (path === "/defi/jupiter/quote"        ) return handleJupiterQuote(url);
-    if (path === "/defi/jupiter/swap" && method === "POST") return handleJupiterSwap(req);
+    if (path === "/defi/jupiter/quote"        ) return handleJupiterQuote(url, env);
+    if (path === "/defi/jupiter/swap" && method === "POST") return handleJupiterSwap(req, env);
     if (path === "/defi/jupiter/price"        ) return handleJupiterPrice(url);
     if (path === "/defi/safety/rugcheck"      ) return handleRugcheck(url);
     if (path === "/defi/token" || path === "/defi/helius/token") return handleToken(url, env);

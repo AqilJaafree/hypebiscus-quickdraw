@@ -167,6 +167,7 @@ function init(): void {
   sendBg<SkillSettings>({ type: "get_skill_settings" })
     .then(settings => {
       jupiterToggle.classList.toggle("on", settings.trade !== false);
+      jupiterToggle.setAttribute("aria-checked", String(settings.trade !== false));
     })
     .catch(() => {});
 

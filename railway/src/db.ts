@@ -68,6 +68,7 @@ const MIGRATIONS: string[] = [
      created_at   timestamptz NOT NULL DEFAULT now(),
      PRIMARY KEY (install_key, mint)
    )`,
+  `ALTER TABLE alerts ADD COLUMN IF NOT EXISTS push_attempts integer NOT NULL DEFAULT 0`,
 ];
 
 export async function migrate(db: Sql): Promise<void> {
@@ -118,7 +119,7 @@ export async function upsertAlert(
       `INSERT INTO alerts (install_key, mint, ticker, condition, price)
        VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (install_key, mint, condition)
-       DO UPDATE SET price = EXCLUDED.price, ticker = EXCLUDED.ticker, triggered = false, fired_at = NULL
+       DO UPDATE SET price = EXCLUDED.price, ticker = EXCLUDED.ticker, triggered = false, fired_at = NULL, push_attempts = 0
        RETURNING ${ALERT_COLS}`,
       [key, a.mint, a.ticker, a.condition, a.price]);
     return rows[0];

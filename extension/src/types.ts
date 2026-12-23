@@ -7,6 +7,8 @@ export interface SafetyScore {
   mintAuthDisabled: boolean;
   freezeAuthDisabled: boolean;
   isSuspicious: boolean;
+  /** Reasons the score was lowered, most serious first; shown in the popup. */
+  risks: string[];
   summary: string;
 }
 
@@ -18,10 +20,21 @@ export interface TokenPrice {
   name: string;
 }
 
+/** Token facts from Jupiter; null means unknown, never zero. */
+export interface TokenMarket {
+  decimals: number | null;
+  volume24h: number | null;
+  liquidity: number | null;
+  marketCap: number | null;
+  holderCount: number | null;
+  topHoldersPct: number | null;
+}
+
 export interface TokenData {
   address: string;
   safety: SafetyScore;
   price: TokenPrice | null;
+  market: TokenMarket;
 }
 
 export interface SwapQuote {
@@ -40,6 +53,8 @@ export interface AdapterQuote {
   outAmount: string;
   priceImpactPct: number;
   routeLabel: string;
+  /** Quickdraw fee already deducted from outAmount, in basis points. */
+  feeBps?: number;
 }
 
 export interface MultiAdapterQuote {
@@ -110,9 +125,16 @@ export const DEFAULT_SKILL_SETTINGS: SkillSettings = {
 export interface DeepPortRequest {
   mint: string;
   ticker: string;
-  price: number;
+  price: number | null;
+  change24h: number | null;
   safetyScore: number;
-  volume24h: number;
+  safetyLabel: string;
+  safetySummary: string;
+  volume24h: number | null;
+  liquidity: number | null;
+  marketCap: number | null;
+  holderCount: number | null;
+  topHoldersPct: number | null;
 }
 
 export interface DeepPortChunk {
@@ -146,17 +168,25 @@ export type BgRequest =
   | { type: "get_watchlist_prices"; mints: string[] }
   | { type: "get_skill_settings" }
   | { type: "set_skill_settings"; settings: SkillSettings }
-  | { type: "quote_multi"; inputMint: string; outputMint: string; amountLamports: number }
+  | { type: "quote_multi"; inputMint: string; outputMint: string; amountLamports: number; slippageBps: number }
   | { type: "get_portfolio" }
   | { type: "get_signals"; address: string; text: string; author: string | null;
       tokenName: string | null; tokenSymbol: string | null; jupiterVerified: boolean }
   | { type: "connect_wallet_reown"; logout?: boolean }
   | { type: "connect_wallet_injected" }
-  | { type: "execute_swap"; inputMint: string; outputMint: string; amountLamports: number; walletAddress: string }
+  | { type: "open_settings" }
+  | { type: "execute_swap"; inputMint: string; outputMint: string; amountLamports: number; walletAddress: string; slippageBps: number }
+  | { type: "swap_status"; signature: string }
   // From the hosted sign page (quickdraw-auth.pages.dev) via the content-script relay:
   | { type: "sign_get_pending" }
   | { type: "sign_build" }
   | { type: "sign_result"; signature?: string; error?: string };
+
+/** Answer to swap_status; mirrors worker/src/tx-status.ts. */
+export interface TxStatus {
+  status: "pending" | "confirmed" | "failed";
+  slippage?: boolean;
+}
 
 export interface SwapResult {
   signature: string;
@@ -173,6 +203,7 @@ export interface PendingSwap {
   outputMint: string;
   amountLamports: number;
   walletAddress: string;
+  slippageBps: number;
   expiresAt: number;
 }
 

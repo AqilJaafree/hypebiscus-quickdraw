@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { testApp, MINT_A, MINT_B } from "./helpers.js";
-import { shouldFire, shouldRearm, tick, fmtPrice, type PushMessage, type SendPush } from "../src/engine.js";
+import { shouldFire, shouldRearm, tick, fmtPrice, MAX_PUSH_ATTEMPTS, type PushMessage, type SendPush } from "../src/engine.js";
 import type { PushSubscriptionJSON } from "../src/db.js";
 
 const SUB = { endpoint: "https://fcm.googleapis.com/fcm/send/abc", keys: { p256dh: "p", auth: "a" } };
@@ -67,6 +67,25 @@ describe("tick", () => {
     const r = recorder();
     expect(await tick(db, r.send, priceFetch({ [MINT_A]: 2 }))).toMatchObject({ fired: 1, pushed: 0 });
     expect((await call("GET", "/v1/alerts")).json.alerts[0].triggered).toBe(true);
+  });
+
+  it("retries a failed push on the next tick instead of losing the alert", async () => {
+    const { db, call } = await testApp();
+    await call("PUT", "/v1/push", { subscription: SUB });
+    await call("POST", "/v1/alerts", { mint: MINT_A, ticker: "JUP", condition: "ABOVE", price: 1 });
+    const up = priceFetch({ [MINT_A]: 2 });
+    expect(await tick(db, recorder("failed").send, up)).toMatchObject({ fired: 0, retrying: 1, pushed: 0 });
+    expect((await call("GET", "/v1/alerts")).json.alerts[0].triggered).toBe(false);
+    expect(await tick(db, recorder().send, up)).toMatchObject({ fired: 1, retrying: 0, pushed: 1 });
+    expect(await tick(db, recorder().send, up)).toMatchObject({ fired: 0 });
+  });
+
+  it("stops retrying after the limit", async () => {
+    const { db, call } = await testApp();
+    await call("PUT", "/v1/push", { subscription: SUB });
+    await call("POST", "/v1/alerts", { mint: MINT_A, ticker: "JUP", condition: "ABOVE", price: 1 });
+    await db.query(`UPDATE alerts SET push_attempts = $1`, [MAX_PUSH_ATTEMPTS - 1]);
+    expect(await tick(db, recorder("failed").send, priceFetch({ [MINT_A]: 2 }))).toMatchObject({ fired: 1, retrying: 0 });
   });
 
   it("drops a subscription the push service says is gone", async () => {

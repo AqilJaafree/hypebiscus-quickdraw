@@ -9,6 +9,9 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   build-linux:
     name: Build Linux binaries
     runs-on: ubuntu-22.04
@@ -56,6 +59,7 @@ jobs:
 
   build-extension:
     name: Build Chrome extension
+    needs: test
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -63,7 +67,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: extension/package-lock.json
 
@@ -71,19 +75,34 @@ jobs:
         working-directory: extension
         run: npm ci
 
+      - name: Check the tag matches the extension version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(node -p "require('./extension/manifest.json').version")
+          base=${TAG#v}; base=${base%%-*}
+          if [ "$base" != "$version" ]; then
+            echo "::error::Tag $TAG does not match extension/manifest.json version $version"
+            exit 1
+          fi
+
+      # The plain "build" script targets a local worker; releases need build:prod.
       - name: Build extension
         working-directory: extension
-        run: npm run build
+        env:
+          EXTENSION_SECRET: ${{ secrets.EXTENSION_SECRET }}
+        run: |
+          if [ -z "$EXTENSION_SECRET" ]; then
+            echo "::error::Add the EXTENSION_SECRET repository secret before releasing"
+            exit 1
+          fi
+          npm run build:prod
+          grep -q 'quickdraw-worker.wanaqilre.workers.dev' dist/background.js
 
       - name: Package extension
         run: |
           cd extension
-          zip -r ../quickdraw-extension.zip . \
-            --exclude "node_modules/*" \
-            --exclude "src/*" \
-            --exclude "*.ts" \
-            --exclude "tsconfig.json" \
-            --exclude "package*.json"
+          zip -r ../quickdraw-extension.zip manifest.json popup.html icons fonts dist
 
       - name: Upload extension artifact
         uses: actions/upload-artifact@v4
