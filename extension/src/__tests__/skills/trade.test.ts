@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { formatSolAmount, parseOutputAmount, buildTradeHTML, buildTradePanel, maxSpendableSol, toRawAmount } from "../../skills/trade";
 import type { WalletState } from "../../types";
 
@@ -173,7 +173,7 @@ describe("sell flow", () => {
     await new Promise(r => setTimeout(r));
     el.querySelector<HTMLButtonElement>("#qd-sell-btn")!.click();
     await new Promise(r => setTimeout(r));
-    expect(sent.map(m => [m.type, m.amountLamports])).toEqual([["quote_multi", 10_012_345], ["execute_swap", 10_012_345]]);
+    expect(sent.slice(0, 2).map(m => [m.type, m.amountLamports])).toEqual([["quote_multi", 10_012_345], ["execute_swap", 10_012_345]]);
     vi.unstubAllGlobals();
   });
 });
@@ -201,5 +201,90 @@ describe("connect from the trade panel", () => {
     el.querySelector<HTMLButtonElement>("#qd-trade-swap")!.click();
     expect(send.mock.calls[0][0]).toEqual({ type: "connect_wallet_reown" });
     vi.unstubAllGlobals();
+  });
+});
+
+describe("swap safety", () => {
+  const W: WalletState = { address: "W", adapter: "injected", connected: true };
+  const flush = async (): Promise<void> => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+  let sent: Array<Record<string, any>>;
+  let impact: number;
+  let status: unknown;
+  let el: HTMLElement;
+
+  const setup = (stored: Record<string, unknown> = {}): void => {
+    vi.useFakeTimers();
+    sent = []; impact = 0; status = { status: "confirmed" };
+    vi.stubGlobal("chrome", {
+      storage: { local: { get: async () => stored, set: async (v: object) => { Object.assign(stored, v); } } },
+      runtime: { sendMessage: (m: Record<string, any>, cb: (r: unknown) => void) => {
+        sent.push(m);
+        const q = { adapter: "jupiter", outAmount: "1", priceImpactPct: impact, routeLabel: "J" };
+        cb({ ok: true, data: m.type === "quote_multi" ? { best: q, all: [q] }
+          : m.type === "swap_status" ? status : { signature: "s", explorer: "https://x" } });
+      } },
+    });
+    el = buildTradePanel("MINT", "T", W, 0, 1, 6);
+    document.body.appendChild(el);
+  };
+  const click = async (sel = "#qd-trade-swap"): Promise<void> => { el.querySelector<HTMLButtonElement>(sel)!.click(); await flush(); };
+  const count = (t: string): number => sent.filter(m => m.type === t).length;
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); document.body.innerHTML = ""; });
+
+  it("uses and remembers the chosen slippage", async () => {
+    const stored: Record<string, unknown> = {};
+    setup(stored); await flush();
+    await click('[data-slippage="300"]');
+    await click(); await click();
+    expect(stored.slippageBps).toBe(300);
+    expect(sent.filter(m => m.type !== "swap_status").map(m => m.slippageBps)).toEqual([300, 300]);
+  });
+
+  it("ignores a stored slippage that is not an option", async () => {
+    setup({ slippageBps: 5000 }); await flush(); await click();
+    expect(sent[0].slippageBps).toBe(50);
+  });
+
+  it("needs a second click on extreme price impact", async () => {
+    setup(); impact = 34; await flush();
+    await click();
+    expect(el.textContent).toContain("High price impact");
+    await click();
+    expect(count("execute_swap")).toBe(0);
+    expect(el.querySelector("#qd-trade-swap")!.textContent).toContain("Buy anyway");
+    await click();
+    expect(count("execute_swap")).toBe(1);
+  });
+
+  it("refreshes a stale quote instead of executing it", async () => {
+    setup(); await flush(); await click();
+    vi.advanceTimersByTime(31_000);
+    await click();
+    expect([count("quote_multi"), count("execute_swap")]).toEqual([2, 0]);
+  });
+
+  it("blocks a second swap until the first is confirmed", async () => {
+    setup(); status = { status: "pending" }; await flush();
+    await click(); await click();
+    expect(el.textContent).toContain("waiting for confirmation");
+    await click();
+    expect(count("execute_swap")).toBe(1);
+    status = { status: "confirmed" };
+    await vi.advanceTimersByTimeAsync(2_100);
+    expect(el.textContent).toContain("Swap confirmed");
+  });
+
+  it("reports an on-chain slippage failure", async () => {
+    setup(); status = { status: "failed", slippage: true }; await flush();
+    await click(); await click();
+    expect(el.textContent).toContain("past your slippage limit");
+    expect(el.textContent).not.toContain("confirmed");
+  });
+
+  it("says so when a swap never confirms", async () => {
+    setup(); status = { status: "pending" }; await flush();
+    await click(); await click();
+    await vi.advanceTimersByTimeAsync(95_000);
+    expect(el.textContent).toContain("Check Solscan before trying again");
   });
 });

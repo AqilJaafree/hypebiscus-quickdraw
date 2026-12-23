@@ -8,7 +8,7 @@ import type {
   BgRequest, BgResponse, SafetyScore, TokenData, TokenMarket, TokenPrice,
   WalletState, PriceAlert, WatchItem, WatchItemWithPrice, SkillSettings,
   DeepPortRequest, DeepPortMessage, AdapterQuote, MultiAdapterQuote,
-  PortfolioItem, SwapResult, PendingSwap,
+  PortfolioItem, SwapResult, PendingSwap, TxStatus,
 } from "./types";
 import { DEFAULT_SKILL_SETTINGS } from "./types";
 import type { TweetContext } from "./tweet-context";
@@ -85,12 +85,13 @@ async function fetchQuoteFromWorker(
   inputMint: string,
   outputMint: string,
   amountLamports: number,
+  slippageBps: number,
 ): Promise<unknown> {
   const params = new URLSearchParams({
     inputMint,
     outputMint,
     amount: String(amountLamports),
-    slippageBps: "50",
+    slippageBps: String(slippageBps),
   });
   const resp = await fetch(`${WORKER_URL}/defi/jupiter/quote?${params}`, {
     headers: {
@@ -106,13 +107,14 @@ async function fetchRaydiumQuote(
   inputMint: string,
   outputMint: string,
   amountLamports: number,
+  slippageBps: number,
 ): Promise<AdapterQuote | null> {
   try {
     const params = new URLSearchParams({
       inputMint,
       outputMint,
       amount: String(amountLamports),
-      slippageBps: "50",
+      slippageBps: String(slippageBps),
       txVersion: "V0",
     });
     const resp = await fetch(
@@ -331,6 +333,7 @@ async function buildSwapTx(
   outputMint: string,
   amountLamports: number,
   walletAddress: string,
+  slippageBps: number,
 ): Promise<string> {
   const resp = await fetch(`${WORKER_URL}/defi/jupiter/swap`, {
     method: "POST",
@@ -343,7 +346,7 @@ async function buildSwapTx(
       inputMint,
       outputMint,
       amount: amountLamports,
-      slippageBps: 50,
+      slippageBps,
       userPublicKey: walletAddress,
     }),
   });
@@ -396,7 +399,7 @@ async function handleMessage(
       }
       if (msg.type === "sign_build") {
         const p = await readPendingSwap();
-        respond({ ok: true, data: await buildSwapTx(p.inputMint, p.outputMint, p.amountLamports, p.walletAddress) });
+        respond({ ok: true, data: await buildSwapTx(p.inputMint, p.outputMint, p.amountLamports, p.walletAddress, p.slippageBps) });
         return;
       }
       // sign_result: build the explorer link here rather than trusting the page.
@@ -643,8 +646,8 @@ async function handleMessage(
 
     if (msg.type === "quote_multi") {
       const [jupiterResult, raydiumResult] = await Promise.allSettled([
-        fetchQuoteFromWorker(msg.inputMint, msg.outputMint, msg.amountLamports),
-        fetchRaydiumQuote(msg.inputMint, msg.outputMint, msg.amountLamports),
+        fetchQuoteFromWorker(msg.inputMint, msg.outputMint, msg.amountLamports, msg.slippageBps),
+        fetchRaydiumQuote(msg.inputMint, msg.outputMint, msg.amountLamports, msg.slippageBps),
       ]);
 
       const quotes: AdapterQuote[] = [];
@@ -713,6 +716,20 @@ async function handleMessage(
       return;
     }
 
+    if (msg.type === "swap_status") {
+      const resp = await fetch(`${WORKER_URL}/defi/tx-status?signature=${encodeURIComponent(msg.signature)}`, {
+        headers: { "X-Quickdraw-Client": "extension", "Authorization": `Bearer ${EXTENSION_SECRET}` },
+      });
+      if (!resp.ok) throw new Error("Status unavailable");
+      const status = await resp.json() as TxStatus;
+      if (status.status === "confirmed" && walletState.address) {
+        // Balances changed: don't serve the cached ones.
+        chrome.storage.session.remove(`portfolio_${walletState.address}`).catch(() => {});
+      }
+      respond({ ok: true, data: status });
+      return;
+    }
+
     if (msg.type === "execute_swap") {
       await walletReady;
       if (!walletState.connected || !walletState.address) {
@@ -734,6 +751,7 @@ async function handleMessage(
           outputMint: msg.outputMint,
           amountLamports: msg.amountLamports,
           walletAddress: msg.walletAddress,
+          slippageBps: msg.slippageBps,
           expiresAt: Date.now() + SIGN_TIMEOUT_MS,
         };
         await chrome.storage.session.remove("swapResult");
@@ -775,7 +793,7 @@ async function handleMessage(
       // Injected wallet (Phantom/Solflare): build now and sign in the user's tab.
       let txBase64: string;
       try {
-        txBase64 = await buildSwapTx(msg.inputMint, msg.outputMint, msg.amountLamports, msg.walletAddress);
+        txBase64 = await buildSwapTx(msg.inputMint, msg.outputMint, msg.amountLamports, msg.walletAddress, msg.slippageBps);
       } catch (e) {
         respond({ ok: false, error: e instanceof Error ? e.message : "Swap build failed" });
         return;

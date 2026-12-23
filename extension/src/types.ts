@@ -168,18 +168,25 @@ export type BgRequest =
   | { type: "get_watchlist_prices"; mints: string[] }
   | { type: "get_skill_settings" }
   | { type: "set_skill_settings"; settings: SkillSettings }
-  | { type: "quote_multi"; inputMint: string; outputMint: string; amountLamports: number }
+  | { type: "quote_multi"; inputMint: string; outputMint: string; amountLamports: number; slippageBps: number }
   | { type: "get_portfolio" }
   | { type: "get_signals"; address: string; text: string; author: string | null;
       tokenName: string | null; tokenSymbol: string | null; jupiterVerified: boolean }
   | { type: "connect_wallet_reown"; logout?: boolean }
   | { type: "connect_wallet_injected" }
   | { type: "open_settings" }
-  | { type: "execute_swap"; inputMint: string; outputMint: string; amountLamports: number; walletAddress: string }
+  | { type: "execute_swap"; inputMint: string; outputMint: string; amountLamports: number; walletAddress: string; slippageBps: number }
+  | { type: "swap_status"; signature: string }
   // From the hosted sign page (quickdraw-auth.pages.dev) via the content-script relay:
   | { type: "sign_get_pending" }
   | { type: "sign_build" }
   | { type: "sign_result"; signature?: string; error?: string };
+
+/** Answer to swap_status; mirrors worker/src/tx-status.ts. */
+export interface TxStatus {
+  status: "pending" | "confirmed" | "failed";
+  slippage?: boolean;
+}
 
 export interface SwapResult {
   signature: string;
@@ -196,6 +203,7 @@ export interface PendingSwap {
   outputMint: string;
   amountLamports: number;
   walletAddress: string;
+  slippageBps: number;
   expiresAt: number;
 }
 
